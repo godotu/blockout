@@ -246,3 +246,21 @@ third-party compliance review.
 Created by **Sam Wasserman** — [wassermanproductions.com](https://wassermanproductions.com) · [wasserman.ai](https://wasserman.ai).
 
 Windows support contributed and maintained by **Gumbii Digital** ([github.com/GumbiiDigital](https://github.com/GumbiiDigital)) — see [MODIFICATIONS.md](MODIFICATIONS.md).
+
+## ShotCrew 本地浏览器版
+
+用 Chrome 打开命令输出的环回地址。指定一个以 `.blockout` 结尾的工程目录。已有的工程会自动载入，新工程在欢迎页点 **New Project**。运行和导出需要 Node 22、本机浏览器和系统 FFmpeg。
+
+```sh
+npm ci --ignore-scripts
+npm run web:build
+npm run web:serve -- --project "/absolute/path/Scene.blockout" --port 4317
+```
+
+在 **Shoot** 调整走位，在 **Deliver** 导出镜头。浏览器生成逐帧 RGBA 并交给本机 FFmpeg，导出期间保持页面打开。视频、静帧和元数据写在工程的 `exports/` 下。项目文件与自动备份采用原子写入；检测到主文件在别处被修改，会提示重新打开。项目预设保存在当前工程，命令一次绑定一个工程目录。本机版支持手动项目和素材读写、时间线、视口和导出。桌面 MCP 中继与云端参考分析仅在上游桌面入口提供。
+
+### 内嵌到已有同源应用
+
+将 `out/web/` 整个复制到宿主的静态子路径（含许可证文件），再以同源 iframe 加载其中的 `index.html`。加载前设置父窗函数 `createShotcrewBlockoutBridge(frameWindow)`，同步返回 `{ api, folder }`；`api` 实现 `src/preload/index.ts` 中的 `BlockoutAPI`，`folder` 是该场景的宿主标识。也可在首个页面模块执行前，在子窗注入 `window.blockout` 和 `window.blockoutProjectFolder`。内嵌模式由宿主提供持久化与导出，浏览器帧数据的格式是每像素四字节的 RGBA，自下而上。应用应按 iframe 窗口和当前用户的场景权限绑定工程。
+
+Original Blockout by Sam Wasserman (wassermanproductions.com). See LICENSE, NOTICE and MODIFICATIONS.md.

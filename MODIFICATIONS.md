@@ -35,3 +35,9 @@ patch syntax and are documented by path under `third_party/ffmpeg/`.
 A stable or commercial distribution remains gated on upstream/trademark
 permission, platform code signing/notarization, a final FFmpeg/H.264
 distribution review, and the ordinary complete third-party compliance review.
+
+## ShotCrew local browser edition
+
+ShotCrew added a browser entry point, local filesystem/FFmpeg bridge and build commands in November 2026.
+The WebGL renderer, editing engine and original credit surface are shared with upstream.
+The web build includes these notices. It can run in a browser without launching the upstream desktop app.
