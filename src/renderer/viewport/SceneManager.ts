@@ -1,3 +1,4 @@
+// ShotCrew 2026: wait for verified imported geometry before capturing frames. See MODIFICATIONS.md.
 /**
  * SceneManager — the imperative three.js world behind the Viewport.
  *
@@ -52,7 +53,9 @@ interface EntityVisual {
   built: BuiltAsset
   root: THREE.Group
   label?: THREE.Sprite
-  customLoaded?: boolean
+  model?: THREE.Group
+  load?: Promise<void>
+  loadError?: string
 }
 
 export type RenderPass = 'clean' | 'depth' | 'normal'
@@ -73,6 +76,8 @@ export class SceneManager {
   private groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0)
 
   private visuals = new Map<string, EntityVisual>()
+  private shotLifetime = new AbortController()
+  private visualFolder: string | null = null
   private overlay = new THREE.Group() // marks, paths, camera body — hidden in exports
   /** Spike-tape mark visuals (toggled by the HUD "Marks" eye). */
   private marksGroup = new THREE.Group()
@@ -325,6 +330,7 @@ export class SceneManager {
 
   dispose(): void {
     this.disposed = true
+    this.shotLifetime.abort()
     for (const id of [...this.scanVisuals.keys()]) this.removeScanVisual(id)
     cancelAnimationFrame(this.raf)
     this.unsubscribers.forEach((u) => u())
@@ -371,6 +377,10 @@ export class SceneManager {
     const s = this.currentState()
     const docScene = s.scene()
     const shot = s.shot()
+    this.shotLifetime.abort()
+    this.shotLifetime = new AbortController()
+    const differentSource = this.visualFolder !== s.projectFolder || this.docScene?.id !== docScene?.id
+    this.visualFolder = s.projectFolder
     this.docScene = docScene
     this.shot = shot
     this.evaluator = docScene && shot ? new ShotEvaluator(docScene, shot) : null
@@ -385,7 +395,7 @@ export class SceneManager {
     }
     for (const entity of wanted.values()) {
       const existing = this.visuals.get(entity.id)
-      if (!existing || existing.entity.assetId !== entity.assetId || existing.entity.params !== entity.params) {
+      if (!existing || differentSource || existing.entity.assetId !== entity.assetId || existing.entity.params !== entity.params || existing.entity.sourceFile !== entity.sourceFile) {
         if (existing) this.removeEntityVisual(existing)
         this.addEntityVisual(entity)
       } else {
@@ -528,7 +538,11 @@ export class SceneManager {
   /** Remove a visual and free its GPU resources (long sessions must not leak). */
   private removeEntityVisual(visual: EntityVisual): void {
     this.scene.remove(visual.root)
-    visual.root.traverse((o) => {
+    this.disposeMeshes(visual.root)
+  }
+
+  private disposeMeshes(root: THREE.Object3D) {
+    root.traverse((o) => {
       if (o instanceof THREE.Mesh || o instanceof THREE.Line) {
         o.geometry.dispose()
         const mats = Array.isArray(o.material) ? o.material : [o.material]
@@ -551,33 +565,70 @@ export class SceneManager {
     this.visuals.set(entity.id, visual)
     this.applyEntityBase(visual)
     this.syncLabel(visual)
-    if (entity.assetId.startsWith('custom.') && entity.sourceFile) {
-      void this.loadCustomModel(visual)
+    if (entity.assetId.startsWith('custom.')) {
+      visual.load = this.loadCustomModel(visual)
     }
   }
 
   private async loadCustomModel(visual: EntityVisual): Promise<void> {
     const folder = this.currentState().projectFolder
-    const rel = visual.entity.sourceFile
-    if (!folder || !rel) return
+    const path = visual.entity.sourceFile
     try {
-      const buf = await window.blockout.readProjectFile(folder, rel)
-      const loader = new GLTFLoader()
-      loader.parse(buf, '', (gltf) => {
-        if (this.disposed || !this.visuals.has(visual.entity.id)) return
-        visual.root.remove(visual.built.group)
-        gltf.scene.traverse((o) => {
-          if (o instanceof THREE.Mesh) {
-            o.castShadow = true
-            o.receiveShadow = true
-          }
-        })
-        visual.root.add(gltf.scene)
-        visual.customLoaded = true
-      })
-    } catch (e) {
-      useStore.getState().toast(`Could not load model: ${String(e)}`, 'error')
+      if (!folder || !path) throw Error('Missing project folder or GLB source')
+      const bytes = await window.blockout.readProjectFile(folder, path)
+      if (this.disposed || this.visuals.get(visual.entity.id) !== visual) return
+      const {scene} = await new GLTFLoader().parseAsync(bytes, '')
+      if (this.disposed || this.visuals.get(visual.entity.id) !== visual) {
+        this.disposeMeshes(scene)
+        return
+      }
+      visual.root.remove(visual.built.group)
+      this.disposeMeshes(visual.built.group)
+      scene.traverse(o => { if (o instanceof THREE.Mesh) {o.castShadow = true; o.receiveShadow = true} })
+      visual.root.add(scene)
+      visual.model = scene
+    } catch (error) {
+      if (this.disposed || this.visuals.get(visual.entity.id) !== visual) return
+      visual.loadError = `${visual.entity.name} (${visual.entity.id}; ${path ?? 'missing sourceFile'}): ${String(error)}`
+      useStore.getState().toast('Could not load model: ' + visual.loadError, 'error')
     }
+  }
+
+  getModelStatus() {
+    const required = [...this.visuals.values()].filter(v => v.entity.assetId.startsWith('custom.'))
+    return { total: required.length, files: new Set(required.map(v=>v.entity.sourceFile)).size,
+      loaded: required.filter(v=>v.model).length, errors: required.flatMap(v=>v.loadError?[v.loadError]:[]) }
+  }
+
+  private assertModelsReady() {
+    if (this.disposed || !this.docScene || !this.shot) throw Error('The shot viewport is unavailable')
+    for (const visual of this.visuals.values()) {
+      if (visual.loadError) throw Error('Cannot export a missing model: ' + visual.loadError)
+      if (visual.entity.assetId.startsWith('custom.') && !visual.model)
+        throw Error('Model is still loading: ' + (visual.entity.sourceFile ?? visual.entity.id))
+    }
+  }
+
+  async waitForModels() {
+    const signal=this.shotLifetime.signal
+    signal.throwIfAborted()
+    let cancel!: () => void
+    const switched=new Promise<never>((_,reject)=>{
+      cancel=()=>reject(Error('The shot changed while loading its models'))
+      signal.addEventListener('abort',cancel,{once:true})
+    })
+    try {
+      await Promise.race([Promise.all([...this.visuals.values()].map(v=>v.load)),switched])
+      signal.throwIfAborted()
+      this.assertModelsReady()
+    } finally { signal.removeEventListener('abort',cancel) }
+    return this.getModelStatus()
+  }
+
+  cloneCustomModel(id: string) {
+    const visual=this.visuals.get(id)
+    if (!visual?.model) throw Error('Model unavailable: ' + id)
+    return visual.model.clone(true)
   }
 
   private applyEntityBase(visual: EntityVisual): void {
@@ -2378,6 +2429,7 @@ export class SceneManager {
       showLabels: true
     }
   ): void {
+    this.assertModelsReady()
     this.applyTime(t)
     const overlayWas = this.overlay.visible
     this.overlay.visible = false
@@ -2468,6 +2520,7 @@ export class SceneManager {
 
   /** Top-down blocking diagram camera + overlay paths forced visible. */
   renderTopDown(exportRenderer: THREE.WebGLRenderer, width: number, height: number): void {
+    this.assertModelsReady()
     // Fit an ortho camera around everything interesting.
     const box = new THREE.Box3()
     for (const v of this.visuals.values()) box.expandByObject(v.root)

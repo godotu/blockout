@@ -1,3 +1,4 @@
+// ShotCrew 2026: include loaded custom GLBs in Blender exports. See MODIFICATIONS.md.
 /**
  * Blender handoff: bake the current shot — entities, blocking motion, and
  * the animated camera (rig shake included) — into a .glb that Blender
@@ -11,6 +12,7 @@ import { ShotEvaluator } from '@engine/evaluate'
 import { ASPECT_RATIOS } from '@engine/camera'
 import { useStore } from '../store'
 import { buildAsset } from '../viewport/builders'
+import { getSceneManager } from './scene-access'
 import { exportDims } from './exporter'
 import { getProfile } from '@engine/profiles'
 
@@ -24,6 +26,9 @@ export async function exportGlb(profileId: string): Promise<{ ok: boolean; packa
   if (!scene || !shot || !folder) return { ok: false, error: 'No open shot.' }
 
   const evaluator = new ShotEvaluator(scene, shot)
+  const manager=getSceneManager()
+  if (!manager) return {ok:false,error:'Cannot export: viewport is unavailable.'}
+  try { await manager.waitForModels() } catch(error) { return {ok:false,error:String(error)} }
   const root = new THREE.Scene()
   root.name = `Blockout_${sanitize(shot.name)}`
 
@@ -33,14 +38,14 @@ export async function exportGlb(profileId: string): Promise<{ ok: boolean; packa
   const usedNames = new Set<string>()
   const nodes = new Map<string, THREE.Group>()
   for (const entity of scene.entities) {
-    const built = buildAsset(entity.assetId, entity.params)
+    const built = entity.assetId.startsWith('custom.') ? null : buildAsset(entity.assetId, entity.params)
     const g = new THREE.Group()
     g.name = uniqueName(sanitize(entity.label?.text || entity.name || entity.id), usedNames)
-    g.add(built.group)
+    g.add(built?.group ?? manager.cloneCustomModel(entity.id))
     g.position.set(entity.transform.position.x, entity.transform.position.y, entity.transform.position.z)
     g.rotation.y = entity.transform.rotationY
     g.scale.setScalar(entity.transform.scale)
-    built.setTint(entity.label?.color ?? null)
+    built?.setTint(entity.label?.color ?? null)
     root.add(g)
     nodes.set(entity.id, g)
   }

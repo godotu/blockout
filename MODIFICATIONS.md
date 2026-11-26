@@ -41,3 +41,7 @@ distribution review, and the ordinary complete third-party compliance review.
 ShotCrew added a browser entry point, local filesystem/FFmpeg bridge and build commands in November 2026.
 The WebGL renderer, editing engine and original credit surface are shared with upstream.
 The web build includes these notices. It can run in a browser without launching the upstream desktop app.
+
+ShotCrew also changed the viewport and export pipelines to wait for imported GLBs to
+be parsed and attached to the active scene. Native Blender handoff preserves those
+meshes, and the browser automation hook exposes per-scene loading and failure status.

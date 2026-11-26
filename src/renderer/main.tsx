@@ -1,3 +1,5 @@
+// ShotCrew 2026: expose model readiness for browser acceptance. See MODIFICATIONS.md.
+import { getSceneManager } from './export/scene-access'
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { App } from './App'
@@ -20,6 +22,12 @@ import type { AspectId } from '@engine/types'
 // not a public API; see AGENTS.md.
 ;(window as unknown as Record<string, unknown>).__blockout = {
   store: useStore,
+  getModelStatus: () => getSceneManager()?.getModelStatus() ?? null,
+  waitForModels: async () => {
+    const manager = getSceneManager()
+    if (!manager) throw Error('The shot viewport is unavailable')
+    return manager.waitForModels()
+  },
   exportShot,
   exportStillAtPlayhead,
   exportDimsForTest: (profileId: string, aspect: AspectId, res: ExportResolution) =>

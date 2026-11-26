@@ -1,3 +1,4 @@
+// ShotCrew 2026: custom model readiness before output. See MODIFICATIONS.md.
 // Modified for cross-platform Windows support in 2026; see MODIFICATIONS.md.
 /**
  * The Deliver pipeline. Exports are deterministic: the timeline is stepped
@@ -125,25 +126,31 @@ async function renderPassToMp4(
     height,
     framesExpected: totalFrames
   })
-  const gl = renderer.getContext()
-  const pixels = new Uint8Array(width * height * 4)
-  // Depth normalization range is fixed across the whole shot so the
-  // gradient doesn't pump as subjects approach the camera.
-  const depthRange = pass === 'depth' ? manager.computeShotDepthRange(shot.duration) : undefined
-  for (let i = 0; i < totalFrames; i++) {
-    if (isCancelled()) {
-      await window.blockout.exportCancel(jobId)
-      return { ok: false, error: 'cancelled' }
+  try {
+    const gl = renderer.getContext()
+    const pixels = new Uint8Array(width * height * 4)
+    // Depth normalization range is fixed across the whole shot so the
+    // gradient doesn't pump as subjects approach the camera.
+    const depthRange = pass === 'depth' ? manager.computeShotDepthRange(shot.duration) : undefined
+    for (let i = 0; i < totalFrames; i++) {
+      if (isCancelled()) {
+        await window.blockout.exportCancel(jobId)
+        return { ok: false, error: 'cancelled' }
+      }
+      const t = i / shot.fps
+      manager.renderFrameAt(renderer, t, width, height, pass, { showLabels, depthRange })
+      // Raw RGBA straight from the framebuffer — deterministic bytes, no
+      // canvas PNG encode in the hot loop. ffmpeg vflips (GL is bottom-up).
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+      await window.blockout.exportFrame(jobId, pixels.slice().buffer)
+      progress(i + 1)
+      // Yield so the progress UI paints.
+      if (i % 4 === 0) await new Promise((r) => setTimeout(r, 0))
     }
-    const t = i / shot.fps
-    manager.renderFrameAt(renderer, t, width, height, pass, { showLabels, depthRange })
-    // Raw RGBA straight from the framebuffer — deterministic bytes, no
-    // canvas PNG encode in the hot loop. ffmpeg vflips (GL is bottom-up).
-    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
-    await window.blockout.exportFrame(jobId, pixels.slice().buffer)
-    progress(i + 1)
-    // Yield so the progress UI paints.
-    if (i % 4 === 0) await new Promise((r) => setTimeout(r, 0))
+  } catch (error) {
+    // A model/file failure or a scene change must also release the encoder.
+    await window.blockout.exportCancel(jobId).catch(() => {})
+    throw error
   }
   await window.blockout.exportEnd(jobId)
   const { code, log } = await closed
@@ -214,6 +221,7 @@ function buildMetadata(scene: Scene, shot: Shot, profile: GeneratorProfile): str
 export async function renderStillPngForTest(t: number, width = 320, height = 180): Promise<ArrayBuffer> {
   const manager = getSceneManager()
   if (!manager) throw new Error('no scene manager')
+  await manager.waitForModels()
   const { canvas, renderer } = getExportRenderer()
   canvas.width = width
   canvas.height = height
@@ -280,6 +288,7 @@ export async function exportShot(opts: ExportOptions): Promise<ExportResult> {
 
   manager.suspendLive = true
   try {
+    await manager.waitForModels()
     let done = 0
     for (const pass of passes) {
       const suffix = pass === 'clean' ? 'reference' : pass
@@ -403,6 +412,7 @@ export async function exportStillAtPlayhead(
   canvas.height = height
   manager.suspendLive = true
   try {
+    await manager.waitForModels()
     manager.renderFrameAt(renderer, t, width, height, 'clean', { showLabels })
     const png = await canvasPng(canvas)
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
@@ -506,6 +516,7 @@ export async function exportContactSheet(): Promise<ExportResult> {
     }
     canvas.width = tw
     canvas.height = th
+    await manager.waitForModels()
     manager.renderFrameAt(renderer, 0, tw, th, 'clean', { showLabels: true })
     const col = i % cols
     const row = Math.floor(i / cols)
