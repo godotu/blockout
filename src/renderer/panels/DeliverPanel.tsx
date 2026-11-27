@@ -7,6 +7,7 @@
 import { useMemo, useState } from 'react'
 import { useStore } from '../store'
 import { BUILTIN_PROFILES, getProfile } from '@engine/profiles'
+import { lastFrameTime, type WallAdvisory } from '@engine/wall-advisory'
 import { generatePrompt } from '@engine/prompt'
 import {
   exportShot,
@@ -56,14 +57,21 @@ export function DeliverPanel(): JSX.Element {
   const pct =
     progress.totalFrames > 0 ? Math.round((progress.frame / progress.totalFrames) * 100) : 0
 
-  const run = async (): Promise<void> => {
+  function confirmWarnings(warnings: WallAdvisory[]) {
+    return !warnings.length || window.confirm(warnings.map(warning =>
+      `${warning.timeSec.toFixed(3)}s · ${warning.entityName} fills the center of the final frame.`).join('\n')+'\nExport anyway?')
+  }
+  async function confirmCurrentFrame(time?: number) {
     try {
-      const warning = await getSceneManager()?.wallWarning()
-      if (warning && !window.confirm(`${warning.timeSec.toFixed(3)}s · ${warning.entityName} fills the center of the final frame. Export anyway?`)) return
+      const warning = await getSceneManager()?.wallWarning(time)
+      return confirmWarnings(warning ? [warning] : [])
     } catch (error) {
       toast(`Export failed: ${String(error)}`, 'error')
-      return
+      return false
     }
+  }
+  const run = async (): Promise<void> => {
+    if (!(await confirmCurrentFrame())) return
     const res = await exportShot({ profileId, passes, labels, resolution })
     if (res.ok && res.packagePath) {
       toast('Export complete.', 'success')
@@ -202,14 +210,15 @@ export function DeliverPanel(): JSX.Element {
         className="btn"
         style={{ width: '100%', marginBottom: 10 }}
         disabled={progress.running}
-        onClick={() =>
-          void exportStillAtPlayhead(profileId, resolution, labels !== 'off').then((r) => {
-            if (r.ok && r.packagePath) {
-              toast('Frame exported.', 'success')
-              void window.blockout.showFolder(r.packagePath)
-            } else if (r.error) toast(`Frame export failed: ${r.error}`, 'error')
-          })
-        }
+        onClick={async () => {
+          const time=useStore.getState().time
+          if(time>=lastFrameTime(shot.duration,shot.fps)&&!(await confirmCurrentFrame(time)))return
+          const r=await exportStillAtPlayhead(profileId, resolution, labels !== 'off')
+          if (r.ok && r.packagePath) {
+            toast('Frame exported.', 'success')
+            void window.blockout.showFolder(r.packagePath)
+          } else if (r.error) toast(`Frame export failed: ${r.error}`, 'error')
+        }}
         title="Export ONLY the frame at the playhead as a full-quality PNG — scrub to the exact moment you want first"
       >
         📸 Export this frame (at playhead)
@@ -246,7 +255,7 @@ export function DeliverPanel(): JSX.Element {
           className="btn"
           disabled={progress.running}
           onClick={() =>
-            void exportAnimatic(profileId, resolution).then((r) => {
+            void exportAnimatic(profileId, resolution, confirmWarnings).then((r) => {
               if (r.ok && r.packagePath) {
                 toast('Animatic exported.', 'success')
                 void window.blockout.showFolder(r.packagePath)

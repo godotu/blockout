@@ -393,7 +393,7 @@ export const useStore = create<BlockoutState>((set, get) => ({
           for (const track of take.tracks) {
             track.marks = track.marks.filter((m) => !ids.has(m.id))
           }
-          take.tracks = take.tracks.filter((t) => t.marks.length > 0)
+          take.tracks = take.tracks.filter((t) => t.marks.length > 0 || t.parts?.length)
         }
       }
     })

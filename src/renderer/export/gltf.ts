@@ -39,7 +39,7 @@ export async function exportGlb(profileId: string): Promise<{ ok: boolean; packa
   const nodes = new Map<string, THREE.Group>()
   const take = scene.blocking.find((b) => b.id === shot.blockingTakeId)
   const partNodes = new Map<string, Map<string, THREE.Object3D>>()
-  const trackedIds = new Set((take?.tracks ?? []).filter((t) => t.marks.length > 0).map((t) => t.entityId))
+  const trackedIds = new Set((take?.tracks ?? []).filter((t) => t.marks.length > 0 || t.parts?.length).map((t) => t.entityId))
   for (const entity of scene.entities) {
     if (entity.excludeFromExport || (entity.visible === false &&
       !take?.tracks.some(t=>t.entityId===entity.id&&t.marks.some(m=>m.visible===true)))) continue

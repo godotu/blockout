@@ -1,3 +1,4 @@
+import type { WallAdvisory } from '@engine/wall-advisory'
 // ShotCrew 2026: custom model readiness before output. See MODIFICATIONS.md.
 // Modified for cross-platform Windows support in 2026; see MODIFICATIONS.md.
 /**
@@ -430,7 +431,8 @@ export async function exportStillAtPlayhead(
 /** Export every shot in the scene in order and stitch an animatic. */
 export async function exportAnimatic(
   profileId: string,
-  resolution: ExportResolution = 'auto'
+  resolution: ExportResolution = 'auto',
+  confirmWarnings?: (warnings:WallAdvisory[])=>boolean
 ): Promise<ExportResult> {
   const s = useStore.getState()
   const scene = s.scene()
@@ -446,6 +448,19 @@ export async function exportAnimatic(
     }
   }
   const originalShot = s.shotId
+
+  if(confirmWarnings) {
+    const warnings: WallAdvisory[]=[]
+    try {
+      for(const shot of scene.shots) {
+        s.selectShot(shot.id)
+        const warning=await getSceneManager()?.wallWarning()
+        if(warning)warnings.push(warning)
+      }
+    } catch(error) { return {ok:false,error:String(error)} }
+    finally { if(originalShot)s.selectShot(originalShot) }
+    if(!confirmWarnings(warnings))return {ok:false,error:'cancelled'}
+  }
 
   const clips: string[] = []
   for (const shot of scene.shots) {

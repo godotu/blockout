@@ -204,6 +204,7 @@ export class ShotEvaluator {
   readonly shot: Shot
   private cameraLegs: Leg<CameraMark>[]
   private entityLegs = new Map<string, { entity: Entity; marks: ActorMark[]; legs: Leg<ActorMark>[]; visibility: ActorMark[]; parts?: PartTrack[] }>()
+  private partsByEntity = new Map<string, PartTrack[]>()
   private rigNoise: RigNoise
   private staticEntities: Entity[] = []
 
@@ -218,7 +219,9 @@ export class ShotEvaluator {
     if (take) {
       for (const track of take.tracks) {
         const entity = scene.entities.find((e) => e.id === track.entityId)
-        if (!entity || track.marks.length === 0) continue
+        if (!entity) continue
+        if(track.parts?.length)this.partsByEntity.set(entity.id,track.parts)
+        if(!track.marks.length)continue
         tracked.add(entity.id)
         this.entityLegs.set(entity.id, {
           entity,
@@ -364,6 +367,8 @@ export class ShotEvaluator {
         ...(entity.transform.rotationX !== undefined ? {rotationX: entity.transform.rotationX} : {}),
         ...(entity.transform.rotationZ !== undefined ? {rotationZ: entity.transform.rotationZ} : {}),
         ...(entity.visible !== undefined ? {visible: entity.visible} : {}),
+        ...(this.partsByEntity.has(entity.id)?{parts:Object.fromEntries(
+          this.partsByEntity.get(entity.id)!.map(part=>[part.name,evaluatePart(part,time)]))}:{}),
         gait: 'stand',
         distanceTravelled: 0,
         speed: 0
