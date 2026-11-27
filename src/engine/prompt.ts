@@ -37,7 +37,10 @@ export function generatePrompt(scene: Scene, shot: Shot, profile: GeneratorProfi
   // Subjects in one breath — names/labels only, no movement narration (the
   // reference video shows the movement).
   const take = scene.blocking.find((b) => b.id === shot.blockingTakeId) ?? scene.blocking[0]
+  const visible = (e: (typeof scene.entities)[number]) => !e.excludeFromExport &&
+    (e.visible !== false || !!take?.tracks.find(t => t.entityId === e.id)?.marks.some(m => m.visible === true && m.time <= shot.duration))
   const notable = scene.entities.filter((e) => {
+    if (!visible(e)) return false
     const cat = assetSpec(e.assetId).category
     const moves = take?.tracks.some((tr) => tr.entityId === e.id && tr.marks.length > 0)
     return (
@@ -52,7 +55,7 @@ export function generatePrompt(scene: Scene, shot: Shot, profile: GeneratorProfi
     lines.push(`Subjects: ${[...new Set(names)].join(', ')}.`)
   }
 
-  const envEntities = scene.entities.filter((e) => assetSpec(e.assetId).category === 'environment')
+  const envEntities = scene.entities.filter((e) => visible(e) && assetSpec(e.assetId).category === 'environment')
   if (envEntities.length > 0) {
     const envWords = [...new Set(envEntities.map((e) => assetSpec(e.assetId).promptNoun))]
     lines.push(`Setting: ${envWords.join(', ')}.`)

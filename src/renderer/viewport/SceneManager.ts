@@ -1,3 +1,4 @@
+import { lastFrameTime, wallAdvisory, wallName } from '@engine/wall-advisory'
 // ShotCrew 2026: wait for verified imported geometry before capturing frames. See MODIFICATIONS.md.
 /**
  * SceneManager — the imperative three.js world behind the Viewport.
@@ -54,6 +55,7 @@ interface EntityVisual {
   root: THREE.Group
   label?: THREE.Sprite
   model?: THREE.Group
+  parts?: Map<string, {node: THREE.Object3D; bind: THREE.Matrix4}>
   load?: Promise<void>
   loadError?: string
 }
@@ -587,6 +589,12 @@ export class SceneManager {
       scene.traverse(o => { if (o instanceof THREE.Mesh) {o.castShadow = true; o.receiveShadow = true} })
       visual.root.add(scene)
       visual.model = scene
+      visual.parts = new Map()
+      scene.traverse(node => {
+        if (!/^scpart_\d+$/.test(node.name)) return
+        node.updateMatrix()
+        visual.parts!.set(node.name, {node, bind: node.matrix.clone()})
+      })
     } catch (error) {
       if (this.disposed || this.visuals.get(visual.entity.id) !== visual) return
       visual.loadError = `${visual.entity.name} (${visual.entity.id}; ${path ?? 'missing sourceFile'}): ${String(error)}`
@@ -634,7 +642,8 @@ export class SceneManager {
   private applyEntityBase(visual: EntityVisual): void {
     const t = visual.entity.transform
     visual.root.position.set(t.position.x, t.position.y, t.position.z)
-    visual.root.rotation.y = t.rotationY
+    visual.root.rotation.set(t.rotationX ?? 0, t.rotationY, t.rotationZ ?? 0, 'XYZ')
+    visual.root.visible = visual.entity.visible !== false
     visual.root.scale.setScalar(t.scale)
     visual.built.setTint(visual.entity.label?.color ?? null)
   }
@@ -981,12 +990,12 @@ export class SceneManager {
 
     // 3) Selection
     const pickables: THREE.Object3D[] = []
-    for (const v of this.visuals.values()) pickables.push(v.root)
+    for (const v of this.visuals.values()) if (v.root.visible) pickables.push(v.root)
     pickables.push(this.cameraBody)
     const hits = this.raycaster.intersectObjects(pickables, true)
     // Label sprites float above heads — picking through them selects what
     // the user actually aimed at.
-    const hit = hits.find((h) => !(h.object instanceof THREE.Sprite))
+    const hit = hits.find((h) => h.object.visible && !(h.object instanceof THREE.Sprite))
     if (hit) {
       let o: THREE.Object3D | null = hit.object
       while (o) {
@@ -2064,7 +2073,20 @@ export class SceneManager {
       if (!this.entityHasTrack(es.entityId) && !visual.entity.attachedTo) {
         visual.root.position.y = visual.entity.transform.position.y
       }
-      visual.root.rotation.y = es.heading
+      visual.root.rotation.set(es.rotationX ?? 0, es.heading, es.rotationZ ?? 0, 'XYZ')
+      visual.root.visible = es.visible !== false
+      if (visual.parts) {
+        for (const [name, {node, bind}] of visual.parts) {
+          const matrix = es.parts?.[name]
+          node.visible = matrix !== null
+          node.matrixAutoUpdate = false
+          if (matrix) {
+            const [a,b,c,d,e,f,g,h,i,x,y,z] = matrix as [number,number,number,number,number,number,number,number,number,number,number,number]
+            node.matrix.set(a,d,g,x, b,e,h,y, c,f,i,z, 0,0,0,1)
+          } else node.matrix.copy(bind)
+          node.matrixWorldNeedsUpdate = true
+        }
+      }
       // Stage-level pose (params.pose: a person sits on the bus without any
       // marks) and manual joint offsets (params.joint_*: fight/dance poses).
       const params = visual.entity.params
@@ -2128,7 +2150,7 @@ export class SceneManager {
     for (let pass = 0; pass < 3; pass++) {
       for (const visual of this.visuals.values()) {
         const e = visual.entity
-        if (!e.attachedTo || !e.attachedLocal) continue
+        if (!e.attachedTo || !e.attachedLocal || !this.transform.dragging) continue
         if (this.entityHasTrack(e.id)) continue
         if (this.transform.dragging && this.dragStart?.has(e.id)) continue // being adjusted
         if (puppeteering === e.id) continue
@@ -2380,6 +2402,42 @@ export class SceneManager {
 
   /* -------------------------- export render hook ------------------------ */
 
+  async wallWarning(requestedTime?: number) {
+    const shot = this.shot
+    if (!shot) return undefined
+    await this.waitForModels()
+    const time = requestedTime ?? lastFrameTime(shot.duration, shot.fps)
+    this.applyTime(time)
+    try {
+      this.scene.updateMatrixWorld(true)
+      this.shotCam.updateMatrixWorld(true)
+      const ray = new THREE.Raycaster()
+      const normal = new THREE.Vector3()
+      const normalMatrix = new THREE.Matrix3()
+      const meshes: THREE.Mesh[] = []
+      const owner = new Map<THREE.Object3D, Entity>()
+      for (const visual of this.visuals.values()) {
+        if (visual.entity.excludeFromExport) continue
+        visual.root.traverseVisible(node => {
+          if (node instanceof THREE.Mesh) { meshes.push(node); owner.set(node, visual.entity) }
+        })
+      }
+      return wallAdvisory(time, (x,y) => {
+        ray.setFromCamera(new THREE.Vector2(x,y),this.shotCam)
+        const hit = ray.intersectObjects(meshes,false)[0]
+        if (!hit) return undefined
+        const entity = owner.get(hit.object)!
+        // With a double-sided GLB, the exit face of a wall containing the
+        // camera can be hit. Only a front-facing entry counts as obstruction.
+        const entry = hit.face && normal.copy(hit.face.normal)
+          .applyMatrix3(normalMatrix.getNormalMatrix(hit.object.matrixWorld)).dot(ray.ray.direction)<0
+        return {entityId:entity.id,name:entity.name,distance:hit.distance,
+          wall:!!entry && (entity.occluder === 'wall' || entity.assetId === 'prim.wall' ||
+            (!entity.occluder && !!entity.sourceFile && wallName(entity.name)))}
+      })
+    } finally { this.applyTime(this.currentState().time) }
+  }
+
   /** Camera-to-scene distance range at the CURRENT applied time. */
   private measureDepthRange(): { near: number; far: number } {
     const camPos = this.shotCam.position
@@ -2387,6 +2445,7 @@ export class SceneManager {
     let maxD = 0
     const box = new THREE.Box3()
     for (const v of this.visuals.values()) {
+      if (!v.root.visible || v.entity.excludeFromExport) continue
       box.setFromObject(v.root)
       if (box.isEmpty()) continue
       minD = Math.min(minD, Math.max(0.1, box.distanceToPoint(camPos)))

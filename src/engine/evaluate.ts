@@ -22,6 +22,7 @@ import type {
   EntityState,
   GaitId,
   MarkBase,
+  PartTrack,
   Scene,
   Shot,
   ShotState,
@@ -66,7 +67,7 @@ function buildLegs<M extends MarkBase>(marks: M[]): Leg<M>[] {
     // A hold reaching past the next mark's arrival would leave a 1ms
     // teleport; truncate the hold so there is always a real travel window.
     const departTime = Math.min(from.time + from.hold, Math.max(from.time, to.time - 0.1))
-    const arriveTime = Math.max(to.time, departTime + 0.001)
+    const arriveTime = to.time > departTime ? to.time : departTime + 0.001
     const points: V3[] = [from.position, ...(to.via ?? []), to.position]
     const path = new Path(points)
     legs.push({ from, to, departTime, arriveTime, path, distanceBefore })
@@ -151,6 +152,34 @@ function evaluateTrack<M extends MarkBase>(
   }
 }
 
+function absoluteRotation(result: ReturnType<typeof evaluateTrack<ActorMark>>, entity: Entity) {
+  if (!result.leg) return result.atMark?.rotation
+  const {from, to} = result.leg
+  if (!from.rotation && !to.rotation) return undefined
+  const base = {x: entity.transform.rotationX ?? 0, y: entity.transform.rotationY, z: entity.transform.rotationZ ?? 0}
+  const a = from.rotation ?? { ...base, y: from.arriveHeading ?? base.y }
+  const b = to.rotation ?? { ...base, y: to.arriveHeading ?? base.y }
+  const u = easedProgress(result.legProgress, from.easeOut, to.easeIn)
+  return {x: lerpAngle(a.x,b.x,u), y: lerpAngle(a.y,b.y,u), z: lerpAngle(a.z,b.z,u)}
+}
+
+/** Evaluate a sampled affine curve without accumulating state between frames. */
+export function evaluatePart(track: PartTrack, time: number): number[] | null {
+  const keys = track.keys
+  let lo = 0, hi = keys.length
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >>> 1
+    if (keys[mid]![0] <= time) lo = mid
+    else hi = mid
+  }
+  const [start, a] = keys[lo]!
+  const next = keys[lo + 1]
+  if (!a || !next?.[1] || time <= start) return a
+  const target = next[1]
+  const u = (time - start) / (next[0] - start)
+  return a.map((value, i) => lerp(value, target[i]!, u))
+}
+
 export interface SpeedWarning {
   entityId: string | 'camera'
   entityName: string
@@ -165,7 +194,7 @@ export class ShotEvaluator {
   readonly scene: Scene
   readonly shot: Shot
   private cameraLegs: Leg<CameraMark>[]
-  private entityLegs = new Map<string, { entity: Entity; marks: ActorMark[]; legs: Leg<ActorMark>[] }>()
+  private entityLegs = new Map<string, { entity: Entity; marks: ActorMark[]; legs: Leg<ActorMark>[]; visibility: ActorMark[]; parts?: PartTrack[] }>()
   private rigNoise: RigNoise
   private staticEntities: Entity[] = []
 
@@ -185,6 +214,8 @@ export class ShotEvaluator {
         this.entityLegs.set(entity.id, {
           entity,
           marks: track.marks,
+          visibility: track.marks.filter(m => m.visible !== undefined).sort((a, b) => a.time - b.time),
+          parts: track.parts,
           legs: track.marks.length >= 2 ? buildLegs(track.marks) : []
         })
         const sorted = [...track.marks].sort((a, b) => a.time - b.time)
@@ -213,8 +244,9 @@ export class ShotEvaluator {
     if (trackInfo) {
       const r = evaluateTrack(trackInfo.marks, trackInfo.legs, t)
       const heading =
-        r.travelHeading ??
+        absoluteRotation(r, trackInfo.entity)?.y ??
         r.atMark?.arriveHeading ??
+        r.travelHeading ??
         this.lastTravelHeading(trackInfo.legs, t) ??
         trackInfo.entity.transform.rotationY
       return { position: r.position, heading }
@@ -277,11 +309,17 @@ export class ShotEvaluator {
     const time = Math.min(Math.max(0, t), this.shot.duration)
     const entities: EntityState[] = []
 
-    for (const { entity, marks, legs } of this.entityLegs.values()) {
+    for (const { entity, marks, legs, visibility, parts } of this.entityLegs.values()) {
       const r = evaluateTrack(marks, legs, time)
-      const arriveHeading = r.atMark?.arriveHeading
+      const rotation = absoluteRotation(r, entity)
+      const arriveHeading = r.atMark?.arriveHeading ?? (r.leg && time === r.leg.arriveTime ? r.leg.to.arriveHeading : undefined)
       const heading =
-        r.travelHeading ?? arriveHeading ?? this.lastTravelHeading(legs, time) ?? entity.transform.rotationY
+        rotation?.y ?? arriveHeading ?? r.travelHeading ?? this.lastTravelHeading(legs, time) ?? entity.transform.rotationY
+      let visible = entity.visible
+      for (let i=visibility.length-1;i>=0;i--) {
+        const mark=visibility[i]!
+        if(mark.time<=time){visible=mark.visible;break}
+      }
       // Gait: while travelling, the gait of the mark we travel toward;
       // while holding, the gait of the mark we're at.
       const gait: GaitId = r.leg ? r.leg.to.gait : (r.atMark?.gait ?? 'stand')
@@ -302,6 +340,10 @@ export class ShotEvaluator {
         entityId: entity.id,
         position: r.position,
         heading,
+        ...(rotation || entity.transform.rotationX !== undefined ? {rotationX: rotation?.x ?? entity.transform.rotationX} : {}),
+        ...(rotation || entity.transform.rotationZ !== undefined ? {rotationZ: rotation?.z ?? entity.transform.rotationZ} : {}),
+        ...(visible !== undefined ? {visible} : {}),
+        ...(parts?.length ? {parts: Object.fromEntries(parts.map(part => [part.name, evaluatePart(part, time)]))} : {}),
         gait: r.leg && spec.travels ? gait : r.leg ? 'walk' : gait,
         distanceTravelled: r.distanceTravelled,
         speed: r.speed,
@@ -314,6 +356,9 @@ export class ShotEvaluator {
         entityId: entity.id,
         position: entity.transform.position,
         heading: entity.transform.rotationY,
+        ...(entity.transform.rotationX !== undefined ? {rotationX: entity.transform.rotationX} : {}),
+        ...(entity.transform.rotationZ !== undefined ? {rotationZ: entity.transform.rotationZ} : {}),
+        ...(entity.visible !== undefined ? {visible: entity.visible} : {}),
         gait: 'stand',
         distanceTravelled: 0,
         speed: 0

@@ -76,6 +76,9 @@ export interface Transform {
   position: V3
   /** Yaw around +Y. Entities are upright; full rotation lives on marks/camera. */
   rotationY: number
+  /** Imported full rotation in XYZ Euler order. */
+  rotationX?: number
+  rotationZ?: number
   scale: number
 }
 
@@ -100,6 +103,9 @@ export interface Entity {
   attachedLocal?: { x: number; y: number; z: number; rotY: number }
   /** Hide this entity in every export pass (still visible in the editor). */
   excludeFromExport?: boolean
+  visible?: boolean
+  /** Architectural faces eligible for the end-frame advisory. */
+  occluder?: 'wall' | 'opening'
 }
 
 /** Shared mark fields. A mark = a position an entity/camera hits at a time. */
@@ -125,6 +131,10 @@ export interface ActorMark extends MarkBase {
   gait: GaitId
   /** If set, face this heading (yaw) on arrival; otherwise keep travel heading. */
   arriveHeading?: number
+  /** Absolute XYZ rotation. Interpolated independently of the travel tangent. */
+  rotation?: V3
+  /** Step-valued visibility. Omission inherits the previous authored value. */
+  visible?: boolean
   /**
    * Per-joint pose offsets (radians) held AT this mark and interpolated
    * while travelling between marks — keyframed limb choreography for
@@ -151,9 +161,17 @@ export interface CameraMark extends MarkBase {
   focusDistance?: number
 }
 
+/** A named GLB mesh part. Samples store the first three rows of a column-major
+ * affine matrix (12 scalars), or null for a hidden geometric variant. */
+export interface PartTrack {
+  name: string
+  keys: [time: number, matrix: number[] | null][]
+}
+
 export interface EntityTrack {
   entityId: string
   marks: ActorMark[]
+  parts?: PartTrack[]
 }
 
 /**
@@ -291,8 +309,12 @@ export interface ProjectDoc {
 export interface EntityState {
   entityId: string
   position: V3
-  /** Travel heading (yaw). */
+  /** Evaluated heading (yaw). */
   heading: number
+  rotationX?: number
+  rotationZ?: number
+  visible?: boolean
+  parts?: Record<string, number[] | null>
   gait: GaitId
   /** Meters travelled since shot start — drives gait cycle phase. */
   distanceTravelled: number

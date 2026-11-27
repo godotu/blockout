@@ -21,6 +21,7 @@ import type { AspectId } from '@engine/types'
 // Automation surface for the e2e smoke test and for AI-agent driving —
 // not a public API; see AGENTS.md.
 ;(window as unknown as Record<string, unknown>).__blockout = {
+  wallWarning: (time?: number) => getSceneManager()?.wallWarning(time),
   store: useStore,
   getModelStatus: () => getSceneManager()?.getModelStatus() ?? null,
   waitForModels: async () => {

@@ -45,3 +45,9 @@ The web build includes these notices. It can run in a browser without launching 
 ShotCrew also changed the viewport and export pipelines to wait for imported GLBs to
 be parsed and attached to the active scene. Native Blender handoff preserves those
 meshes, and the browser automation hook exposes per-scene loading and failure status.
+
+The November 2026 fidelity update adds explicit XYZ orientation and step visibility
+to blocking marks, deterministic playback of named mesh-part motion, and an
+advisory when a nearby wall dominates the final frame. The editor and pinned
+ShotCrew render worker use the same playback source. Existing marks without
+absolute rotation keep native heading behavior.

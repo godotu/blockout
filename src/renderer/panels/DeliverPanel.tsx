@@ -16,6 +16,7 @@ import {
   exportStillAtPlayhead,
   type ExportResolution
 } from '../export/exporter'
+import { getSceneManager } from '../export/scene-access'
 import { exportGlb } from '../export/gltf'
 
 export function DeliverPanel(): JSX.Element {
@@ -56,6 +57,13 @@ export function DeliverPanel(): JSX.Element {
     progress.totalFrames > 0 ? Math.round((progress.frame / progress.totalFrames) * 100) : 0
 
   const run = async (): Promise<void> => {
+    try {
+      const warning = await getSceneManager()?.wallWarning()
+      if (warning && !window.confirm(`${warning.timeSec.toFixed(3)}s · ${warning.entityName} fills the center of the final frame. Export anyway?`)) return
+    } catch (error) {
+      toast(`Export failed: ${String(error)}`, 'error')
+      return
+    }
     const res = await exportShot({ profileId, passes, labels, resolution })
     if (res.ok && res.packagePath) {
       toast('Export complete.', 'success')
