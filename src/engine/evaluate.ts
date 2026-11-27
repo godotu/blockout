@@ -163,6 +163,15 @@ function absoluteRotation(result: ReturnType<typeof evaluateTrack<ActorMark>>, e
   return {x: lerpAngle(a.x,b.x,u), y: lerpAngle(a.y,b.y,u), z: lerpAngle(a.z,b.z,u)}
 }
 
+/** Visibility changes on arrival. Marks with no visibility leave it intact. */
+function visibleAt(entity:Entity, changes:ActorMark[], time:number) {
+  for (let i=changes.length-1;i>=0;i--) {
+    const mark=changes[i]!
+    if(mark.time<=time)return mark.visible
+  }
+  return entity.visible
+}
+
 /** Evaluate a sampled affine curve without accumulating state between frames. */
 export function evaluatePart(track: PartTrack, time: number): number[] | null {
   const keys = track.keys
@@ -315,11 +324,7 @@ export class ShotEvaluator {
       const arriveHeading = r.atMark?.arriveHeading ?? (r.leg && time === r.leg.arriveTime ? r.leg.to.arriveHeading : undefined)
       const heading =
         rotation?.y ?? arriveHeading ?? r.travelHeading ?? this.lastTravelHeading(legs, time) ?? entity.transform.rotationY
-      let visible = entity.visible
-      for (let i=visibility.length-1;i>=0;i--) {
-        const mark=visibility[i]!
-        if(mark.time<=time){visible=mark.visible;break}
-      }
+      const visible = visibleAt(entity,visibility,time)
       // Gait: while travelling, the gait of the mark we travel toward;
       // while holding, the gait of the mark we're at.
       const gait: GaitId = r.leg ? r.leg.to.gait : (r.atMark?.gait ?? 'stand')
@@ -539,11 +544,11 @@ export class ShotEvaluator {
   /** Speed sanity warnings for every travel leg in the shot's blocking. */
   warnings(): SpeedWarning[] {
     const out: SpeedWarning[] = []
-    for (const { entity, legs } of this.entityLegs.values()) {
+    for (const { entity, legs, visibility } of this.entityLegs.values()) {
       const spec = assetSpec(entity.assetId)
       legs.forEach((leg, i) => {
         const duration = leg.arriveTime - leg.departTime
-        if (duration <= 0 || leg.path.length < 0.05) return
+        if (duration <= 0 || leg.path.length < 0.05 || visibleAt(entity,visibility,(leg.arriveTime+leg.departTime)/2)===false) return
         const impliedSpeed = leg.path.length / duration
         const verdict = checkSpeed(leg.to.gait, impliedSpeed, spec.speedScale)
         if (!verdict.ok) {
@@ -569,7 +574,7 @@ export class ShotEvaluator {
    * flips. Returns the mark indices (1-based) of each crossing.
    */
   lineCrossings(): { fromMark: number; toMark: number }[] {
-    const people = this.scene.entities.filter((e) => e.assetId.startsWith('person.'))
+    const people = this.scene.entities.filter((e) => e.assetId.startsWith('person.') && !e.excludeFromExport)
     if (people.length < 2) return []
     const a = people[0]!.id
     const b = people[1]!.id
@@ -577,6 +582,7 @@ export class ShotEvaluator {
     if (marks.length < 2) return []
 
     const sideAt = (camPos: V3, t: number): number => {
+      if(people.slice(0,2).some(entity=>visibleAt(entity,this.entityLegs.get(entity.id)?.visibility??[],t)===false))return 0
       const pa = this.poseOf(a, t).position
       const pb = this.poseOf(b, t).position
       const axisX = pb.x - pa.x

@@ -20,10 +20,12 @@ describe('authored rotation and visibility',()=>{
     for(const mark of marks)delete mark.rotation
     expect(Math.abs(new ShotEvaluator(scene,shot).evaluate(1).entities[0]!.heading)).toBeCloseTo(Math.PI)
   })
-  it('only warns when the center and majority of the nearby ending view hit the same wall',()=>{
+  it('only warns when the center and majority of the nearby ending view hit wall geometry',()=>{
     const t=lastFrameTime(30,24), wall={entityId:'wall',name:'Back wall',wall:true,distance:3.85}
     expect(wallAdvisory(t,()=>wall)).toMatchObject({timeSec:719/24,entityName:'Back wall',coveredRays:9})
     expect(wallAdvisory(t,(x,y)=>x===0&&y===0?undefined:wall)).toBeUndefined()
     expect(wallAdvisory(t,()=>({...wall,distance:24}))).toBeUndefined()
+    expect(wallAdvisory(t,(x,y)=>y===-.5?undefined:x===.5?{...wall,entityId:'adjacent'}:wall))
+      .toMatchObject({entityId:'wall',coveredRays:6})
   })
 })

@@ -35,7 +35,7 @@ export function wallAdvisory(timeSec: number, cast: (x: number, y: number) => Wa
   for (const x of [-.5, 0, .5]) for (const y of [-.5, 0, .5]) {
     if (x === 0 && y === 0) continue
     const hit = cast(x, y)
-    if (hit?.entityId === center.entityId && hit.wall && hit.distance <= 8) coveredRays++
+    if (hit?.wall && hit.distance <= 8) coveredRays++
   }
   if (coveredRays < 5) return
   return {code: 'end_frame_wall', timeSec, entityId: center.entityId,
