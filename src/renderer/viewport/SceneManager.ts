@@ -2087,39 +2087,15 @@ export class SceneManager {
           node.matrixWorldNeedsUpdate = true
         }
       }
-      // Stage-level pose (params.pose: a person sits on the bus without any
-      // marks) and manual joint offsets (params.joint_*: fight/dance poses).
-      const params = visual.entity.params
-      let gait = es.gait
-      if (!this.entityHasTrack(es.entityId) && typeof params?.pose === 'string') {
-        gait = params.pose as typeof es.gait
-      }
-      let overrides: Record<string, number> | undefined
-      if (params) {
-        for (const key of Object.keys(params)) {
-          const v = params[key]
-          if (key.startsWith('joint_') && typeof v === 'number' && v !== 0) {
-            (overrides ??= {})[key.slice(6)] = v
-          }
-        }
-      }
-      // Mark-keyframed joints (pose-per-mark choreography, interpolated by
-      // the evaluator) layer additively on the entity's static pose offsets.
-      if (es.joints) {
-        for (const [key, v] of Object.entries(es.joints)) {
-          if (v === 0) continue
-          ;(overrides ??= {})[key] = (overrides?.[key] ?? 0) + v
-        }
-      }
-      const stride = GAITS[gait].strideLength * Math.max(visual.entity.transform.scale, 0.2)
+      const stride = GAITS[es.gait].strideLength * Math.max(visual.entity.transform.scale, 0.2)
       const phase = stride > 0 ? (es.distanceTravelled / stride) % 1 : 0
       visual.built.animate?.({
-        gait,
+        gait: es.gait,
         phase,
         speed: es.speed,
         distance: es.distanceTravelled,
         time: t,
-        overrides
+        overrides: es.joints
       })
     }
 

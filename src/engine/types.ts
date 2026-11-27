@@ -320,7 +320,7 @@ export interface EntityState {
   distanceTravelled: number
   /** Current speed m/s (0 when holding). */
   speed: number
-  /** Interpolated per-joint pose offsets from the marks (radians). */
+  /** Authored entity offsets plus evaluated mark offsets (radians). */
   joints?: Record<string, number>
 }
 

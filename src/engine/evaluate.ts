@@ -205,6 +205,7 @@ export class ShotEvaluator {
   private cameraLegs: Leg<CameraMark>[]
   private entityLegs = new Map<string, { entity: Entity; marks: ActorMark[]; legs: Leg<ActorMark>[]; visibility: ActorMark[]; parts?: PartTrack[] }>()
   private partsByEntity = new Map<string, PartTrack[]>()
+  private staticJointsByEntity = new Map<string, Record<string, number>>()
   private rigNoise: RigNoise
   private staticEntities: Entity[] = []
 
@@ -241,6 +242,14 @@ export class ShotEvaluator {
       }
     }
     this.staticEntities = scene.entities.filter((e) => !tracked.has(e.id))
+    for (const entity of scene.entities) {
+      const joints = Object.entries(entity.params ?? {}).flatMap(([key, value]) =>
+        key.startsWith('joint_') && typeof value === 'number' && value !== 0
+          ? [[key.slice(6), value] as const]
+          : []
+      )
+      if (joints.length) this.staticJointsByEntity.set(entity.id, Object.fromEntries(joints))
+    }
   }
 
   /** First mark time per tracked entity (marriage applies before this). */
@@ -360,6 +369,7 @@ export class ShotEvaluator {
     }
 
     for (const entity of this.staticEntities) {
+      const pose = entity.params?.pose
       entities.push({
         entityId: entity.id,
         position: entity.transform.position,
@@ -369,7 +379,7 @@ export class ShotEvaluator {
         ...(entity.visible !== undefined ? {visible: entity.visible} : {}),
         ...(this.partsByEntity.has(entity.id)?{parts:Object.fromEntries(
           this.partsByEntity.get(entity.id)!.map(part=>[part.name,evaluatePart(part,time)]))}:{}),
-        gait: 'stand',
+        gait: typeof pose === 'string' && Object.hasOwn(GAITS, pose) ? pose as GaitId : 'stand',
         distanceTravelled: 0,
         speed: 0
       })
@@ -377,6 +387,18 @@ export class ShotEvaluator {
 
     this.resolveBoardings(entities, time)
     this.resolveMarriages(entities, time)
+
+    // Boarding can replace the track's joint offsets. Layer the authored
+    // offsets onto the final track pose, including riders and unmarked actors.
+    for (const entity of entities) {
+      const base = this.staticJointsByEntity.get(entity.entityId)
+      if (!base) continue
+      const offsets = new Map(Object.entries(base))
+      for (const [key, value] of Object.entries(entity.joints ?? {})) {
+        if (value !== 0) offsets.set(key, (offsets.get(key) ?? 0) + value)
+      }
+      entity.joints = Object.fromEntries(offsets)
+    }
 
     return { time, camera: this.evaluateCamera(time, entities), entities }
   }
