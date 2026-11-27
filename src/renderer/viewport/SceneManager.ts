@@ -2150,7 +2150,7 @@ export class SceneManager {
     for (let pass = 0; pass < 3; pass++) {
       for (const visual of this.visuals.values()) {
         const e = visual.entity
-        if (!e.attachedTo || !e.attachedLocal || !this.transform.dragging) continue
+        if (!e.attachedTo || !e.attachedLocal) continue
         if (this.entityHasTrack(e.id)) continue
         if (this.transform.dragging && this.dragStart?.has(e.id)) continue // being adjusted
         if (puppeteering === e.id) continue
