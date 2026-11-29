@@ -24,6 +24,7 @@ import type { AspectId } from '@engine/types'
   wallWarning: (time?: number) => getSceneManager()?.wallWarning(time),
   store: useStore,
   getModelStatus: () => getSceneManager()?.getModelStatus() ?? null,
+  interiorLightForTest: () => getSceneManager()?.interiorLightStateForTest() ?? null,
   waitForModels: async () => {
     const manager = getSceneManager()
     if (!manager) throw Error('The shot viewport is unavailable')

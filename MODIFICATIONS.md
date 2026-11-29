@@ -51,3 +51,20 @@ to blocking marks, deterministic playback of named mesh-part motion, and an
 advisory when a nearby wall dominates the final frame. The editor and pinned
 ShotCrew render worker use the same playback source. Existing marks without
 absolute rotation keep native heading behavior.
+
+The 2026-11-30 interior light update (ShotCrew issue #89) adds an automatic
+fill light for enclosed day views: when the camera actually being drawn sits
+under real roof geometry, walled in on at least three sides, with the direct
+sun occluded by the building, a single shadowless neutral point light hangs
+below the detected ceiling, offset toward the sun side by a quarter of the
+room's short side. Detection is a pure function of the scene's own geometry
+and the drawn camera (fixed probe rays, thresholds and fade bands in
+`src/renderer/viewport/interiorLighting.ts`) — no scene tags, no new fields
+or parameters, no frame-to-frame hysteresis; identical inputs render
+identical pixels in any draw order across the viewport, picture-in-picture
+and every clean export frame. Only the `day` preset is affected; goldenHour,
+night, interiorWarm/Cool, club and the *Sky presets, the depth/normal passes
+and the top-down blocking diagram keep their previous output. Outdoor views,
+awnings, tree shade, single walls and cameras outside the building classify
+to exactly zero. Constants were calibrated on the frozen ShotCrew issue #89
+scene (shots 02/05) plus synthetic open-air negatives and are frozen in code.

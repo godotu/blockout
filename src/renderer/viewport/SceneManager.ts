@@ -34,6 +34,7 @@ import type { Entity, LightingPresetId, Scene as DocScene, Shot } from '@engine/
 import { useStore, selectedEntityIds } from '../store'
 import { on } from '../bus'
 import { buildAsset, markMesh, labelSprite, type BuiltAsset } from './builders'
+import { INTERIOR_LIGHT, classifyInterior, collectFillCandidates } from './interiorLighting'
 
 const RAD2DEG = 180 / Math.PI
 
@@ -100,6 +101,10 @@ export class SceneManager {
   private sun: THREE.DirectionalLight
   private ambient: THREE.HemisphereLight
   private clubLights: THREE.PointLight[] = []
+  /** Interior fill light (issue #89): a shadowless neutral point light that
+   *  only activates for day views the geometry classifier judges enclosed.
+   *  Deterministic per camera — see interiorLighting.ts. */
+  private fillLight: THREE.PointLight
   /** Physical-sky dome for the *Sky lighting presets. Part of the clean export
    *  (deterministic scattering from the sun position); hidden in depth/normal
    *  passes and whenever a non-sky preset is active. */
@@ -240,6 +245,11 @@ export class SceneManager {
       this.clubLights.push(light)
       this.scene.add(light)
     }
+    // Interior fill: intensity stays 0 unless the classifier fires. No
+    // shadow casting — it must never inject new shadow edges.
+    this.fillLight = new THREE.PointLight(INTERIOR_LIGHT.color, 0, INTERIOR_LIGHT.distance, INTERIOR_LIGHT.decay)
+    this.fillLight.castShadow = false
+    this.scene.add(this.fillLight)
 
     // Physical sky dome (huge, backside). Invisible until a *Sky preset is
     // active. Kept out of the overlay so it CAN reach the clean export pass.
@@ -881,6 +891,44 @@ export class SceneManager {
     }
 
     this.scene.fog = env.fog > 0.01 ? new THREE.FogExp2(p.bg, env.fog * 0.06) : null
+  }
+
+  /**
+   * Recompute the interior fill light for the camera ACTUALLY being drawn
+   * (issue #89). Runs fresh every call — no frame-to-frame hysteresis, no
+   * caching — so the viewport, PiP and every clean export frame independently
+   * reach the same deterministic verdict. Depth/normal passes and the
+   * top-down diagram keep their original output (fill off).
+   */
+  private updateInteriorFillLight(camera: THREE.Camera, pass: RenderPass | 'live'): void {
+    const env = this.docScene?.environment
+    if (
+      this.disposed || !env || env.lighting !== INTERIOR_LIGHT.preset ||
+      (pass !== 'clean' && pass !== 'live')
+    ) {
+      this.fillLight.intensity = 0
+      return
+    }
+    this.scene.updateMatrixWorld(true)
+    const candidates = collectFillCandidates(this.visuals.values())
+    // Same sun-direction formula as applyEnvironment, unit length.
+    const sunDir = new THREE.Vector3(
+      Math.cos(env.sunAzimuth) * Math.cos(env.sunElevation),
+      Math.sin(env.sunElevation),
+      Math.sin(env.sunAzimuth) * Math.cos(env.sunElevation)
+    )
+    const verdict = classifyInterior(camera.position, sunDir, candidates)
+    if (!verdict) {
+      this.fillLight.intensity = 0
+      return
+    }
+    this.fillLight.position.copy(verdict.position)
+    this.fillLight.intensity = INTERIOR_LIGHT.intensity * verdict.weight
+  }
+
+  /** Smoke-test hook: current fill light state (position/intensity in world units). */
+  interiorLightStateForTest(): {intensity: number; position: number[]} {
+    return {intensity: this.fillLight.intensity, position: this.fillLight.position.toArray()}
   }
 
   /* ------------------------------ interaction --------------------------- */
@@ -2277,6 +2325,7 @@ export class SceneManager {
       }
       const vx = Math.floor((w - vw) / 2)
       const vy = Math.floor((h - vh) / 2)
+      this.updateInteriorFillLight(this.shotCam, 'live')
       this.renderer.setScissorTest(true)
       this.renderer.setClearColor(0x000000)
       this.renderer.setScissor(0, 0, w, h)
@@ -2289,6 +2338,7 @@ export class SceneManager {
       this.onViewRect?.({ x: vx, y: h - vy - vh, w: vw, h: vh })
     } else {
       this.renderer.setViewport(0, 0, w, h)
+      this.updateInteriorFillLight(this.freeCam, 'live')
       this.renderer.render(this.scene, this.freeCam)
       this.onViewRect?.(null)
 
@@ -2325,6 +2375,9 @@ export class SceneManager {
 
         this.shotCam.aspect = aspect
         this.shotCam.updateProjectionMatrix()
+        // The PiP is a second camera in the same frame — it gets its own
+        // verdict (it may look indoors while the free cam stays outside).
+        this.updateInteriorFillLight(this.shotCam, 'live')
         this.renderer.setScissorTest(true)
         this.renderer.setScissor(px, py, pw, ph)
         this.renderer.setViewport(px, py, pw, ph)
@@ -2525,6 +2578,10 @@ export class SceneManager {
       this.shotCam.aspect = width / height
       this.shotCam.updateProjectionMatrix()
     }
+    // Interior fill is a clean-pass feature: depth/normal passes keep their
+    // original output regardless of scene geometry (their override materials
+    // are light-independent anyway; the explicit off keeps intent visible).
+    this.updateInteriorFillLight(cam, pass)
     exportRenderer.setSize(width, height, false)
     exportRenderer.setViewport(0, 0, width, height)
     // Render twice: the first render after another GL context has touched
@@ -2556,6 +2613,8 @@ export class SceneManager {
   /** Top-down blocking diagram camera + overlay paths forced visible. */
   renderTopDown(exportRenderer: THREE.WebGLRenderer, width: number, height: number): void {
     this.assertModelsReady()
+    // The blocking diagram keeps its original flat look — no interior fill.
+    this.fillLight.intensity = 0
     // Fit an ortho camera around everything interesting.
     const box = new THREE.Box3()
     for (const v of this.visuals.values()) box.expandByObject(v.root)

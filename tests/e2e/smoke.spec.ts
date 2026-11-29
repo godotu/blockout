@@ -185,3 +185,61 @@ test('exports a real package: video + stills + prompt + metadata', async () => {
   expect(meta.cameraMarks.length).toBe(2)
   expect(meta.shot.fps).toBe(24)
 })
+
+// ShotCrew 2026-11-30: interior fill light (issue #89) — deterministic and
+// strictly off outdoors. See MODIFICATIONS.md.
+test('interior fill light: enclosed day room gets a stable light, open air stays off', async () => {
+  test.setTimeout(120_000)
+  // Build a 4 × 4 m room through the same store actions the UI uses: four
+  // wall segments and a flat roof of four 2 m cubes at y=2.5..4.5.
+  await page.evaluate(() => {
+    const w = window as unknown as { __blockout: { store: any } }
+    const store = w.__blockout.store.getState()
+    // addEntity opens its own mutation — never nest it inside mutate().
+    const placed: [string, number, number, number, number, number][] = [
+      ['prim.wall', 20, 0, -2, 0, 1],
+      ['prim.wall', 20, 0, 2, Math.PI, 1],
+      ['prim.wall', 18, 0, 0, -Math.PI / 2, 1],
+      ['prim.wall', 22, 0, 0, Math.PI / 2, 1],
+      ['prim.cube', 19, 2.5, -1, 0, 2],
+      ['prim.cube', 21, 2.5, -1, 0, 2],
+      ['prim.cube', 19, 2.5, 1, 0, 2],
+      ['prim.cube', 21, 2.5, 1, 0, 2],
+    ]
+    for (const [assetId, x, y, z] of placed) store.addEntity(assetId, { x, y, z })
+    store.mutate('orient interior probe room', (doc: any) => {
+      const scene = doc.scenes[0]
+      for (let i = 0; i < placed.length; i++) {
+        const e = scene.entities[scene.entities.length - placed.length + i]
+        const [, , , , rotY, scale] = placed[i]!
+        e.transform.rotationY = rotY
+        e.transform.scale = scale
+      }
+    })
+    // Default environment is already day / azimuth 0.8 / elevation 0.9.
+    // The lifecycle above left camera marks at t=0/4.5 — clear them so the
+    // probe camera path is exactly ours.
+    store.clearCameraMarks()
+    store.setTime(0)
+    store.dropCameraMark({ x: 20.5, y: 1.5, z: 0.5 }, 0.6, 0, 35) // indoors
+    store.setTime(4)
+    store.dropCameraMark({ x: 30, y: 1.6, z: 30 }, 0.6, 0, 35) // open air
+    store.setTime(8)
+    store.dropCameraMark({ x: 20.5, y: 1.5, z: 0.5 }, 0.6, 0, 35) // back indoors
+  })
+  const probe = (t: number) => page.evaluate((time) => {
+    const w = window as unknown as { __blockout: { renderRawForTest: any; interiorLightForTest: any } }
+    const frame = w.__blockout.renderRawForTest(time)
+    return { frame, light: w.__blockout.interiorLightForTest() }
+  }, t)
+  const indoors = await probe(0)
+  expect(indoors.light.intensity).toBeGreaterThan(0)
+  expect(indoors.light.position[1]).toBeGreaterThan(1.5) // hangs below the roof, above the actor
+  // Deterministic with the fill light ON.
+  expect((await probe(0)).frame).toEqual(indoors.frame)
+  // Open air: the classifier must keep the light exactly off.
+  expect((await probe(4)).light.intensity).toBe(0)
+  // Access-order independence: coming back indoors re-derives the same
+  // frame byte-for-byte (no hysteresis, no last-frame state).
+  expect((await probe(8)).frame).toEqual(indoors.frame)
+})
