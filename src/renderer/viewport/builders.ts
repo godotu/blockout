@@ -348,13 +348,26 @@ function animatePerson(j: PersonJoints, input: AnimInput): void {
       break
     }
     case 'crouch': {
-      const drop = j.legLen * 0.3
-      j.root.position.y = -drop
-      j.hipL.rotation.x = 0.9
-      j.hipR.rotation.x = 0.9
-      j.kneeL.rotation.x = -1.4
-      j.kneeR.rotation.x = -1.4
-      j.torso.rotation.x = j.baseLean + 0.3
+      // Deep squat: femur near horizontal, shins angled back, torso leaning
+      // forward (negative X rotation tips upward limbs toward -Z). Leg height
+      // is closed form so the feet stay grounded for any person scale:
+      //   crouchLegH = femur·cos(hip) + shin·cos(hip+knee)
+      //   toeLift compensates the heel raising as the shin tilts back.
+      const hip = 1.75
+      const knee = -2.05
+      const shinAngle = hip + knee
+      const crouchLegH = j.legLen * 0.52 * Math.cos(hip) + j.legLen * 0.48 * Math.cos(shinAngle)
+      const toeLift = Math.max(0, -Math.sin(shinAngle)) * 0.16 * j.scale
+      j.root.position.y = -(j.legLen - crouchLegH - toeLift)
+      j.hipL.rotation.x = hip
+      j.hipR.rotation.x = hip
+      j.kneeL.rotation.x = knee
+      j.kneeR.rotation.x = knee
+      j.torso.rotation.x = -0.55 - j.baseLean
+      j.shoulderL.rotation.x = 0.65
+      j.shoulderR.rotation.x = 0.65
+      j.elbowL.rotation.x = 0.35
+      j.elbowR.rotation.x = 0.35
       if (input.speed > 0) {
         const legAngle = swing * 0.25
         j.hipL.rotation.x += legAngle
