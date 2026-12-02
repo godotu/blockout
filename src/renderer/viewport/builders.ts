@@ -51,6 +51,68 @@ export interface BuiltAsset {
 const TAU = Math.PI * 2
 const BASE_GREY = 0x8a8a92
 
+// T3 person surface palette: STRICT neutral grays (R === G === B in sRGB) —
+// any hue here trips the pure-gray export lock (zero blue-shift like the
+// legacy 0x83838b family). Luminance ladder skin 176 → torso 134 → lower 102
+// (adjacent gaps >= 28); hair/shoe are the darkest slots (>= 0x4a per sRGB).
+const PERSON_SKIN = 0xb0b0b0
+const PERSON_TORSO = 0x868686
+const PERSON_LOWER = 0x666666
+const PERSON_SHOE = 0x4c4c4c
+const PERSON_HAIR_DARK = 0x4e4e4e
+const PERSON_HAIR_SILVER = 0xcacaca
+
+/** Color forms accepted for the muted torso tint (hex / rgb() / hsl()). */
+const COLOR_RE = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$|^(?:rgb|hsl)a?\(/i
+
+/** Torso-zone meshes that carry the optional muted clay tint. */
+const TINT_ZONE_RE = /^p(Waist|Rib|Bust|Lumbar|ArmUpper)/
+
+/**
+ * Muted clay tint (T3): parse `raw` in sRGB, clamp to a low-saturation
+ * mid-lightness clay (S <= 0.28, L in [0.38, 0.60]), blend 85% toward that
+ * tone over the torso gray, and paint ONLY the torso-zone meshes. All other
+ * slots stay strictly neutral. Returns true when a valid color was applied.
+ */
+function applyMutedTorsoTint(root: THREE.Object3D, raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!COLOR_RE.test(trimmed)) return false
+  const src = new THREE.Color()
+  try {
+    src.set(trimmed)
+  } catch {
+    return false
+  }
+  const hsl = { h: 0, s: 0, l: 0 }
+  src.getHSL(hsl, THREE.SRGBColorSpace)
+  const clay = new THREE.Color().setHSL(
+    hsl.h,
+    Math.min(hsl.s, 0.28),
+    Math.min(0.6, Math.max(0.38, hsl.l)),
+    THREE.SRGBColorSpace
+  )
+  const baseSrgb = new THREE.Color()
+  const claySrgb = new THREE.Color()
+  new THREE.Color(PERSON_TORSO).getRGB(baseSrgb, THREE.SRGBColorSpace)
+  clay.getRGB(claySrgb, THREE.SRGBColorSpace)
+  const tint = new THREE.Color().setRGB(
+    baseSrgb.r * 0.15 + claySrgb.r * 0.85,
+    baseSrgb.g * 0.15 + claySrgb.g * 0.85,
+    baseSrgb.b * 0.15 + claySrgb.b * 0.85,
+    THREE.SRGBColorSpace
+  )
+  const hex = tint.getHex(THREE.SRGBColorSpace)
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh
+    if (!(mesh.isMesh ?? false) || !TINT_ZONE_RE.test(mesh.name)) return
+    const cm = mesh.material as THREE.MeshLambertMaterial
+    if (!cm?.color) return
+    cm.color.copy(tint)
+    ;(mesh.userData as TintUserData).origColor = hex
+  })
+  return true
+}
+
 /** Meshes carry their original color so setTint can restore it. */
 interface TintUserData {
   origColor?: number
@@ -190,7 +252,7 @@ function buildPerson(assetId: string, params?: Record<string, number | string>):
   // Pelvis segment — a rounded ellipsoid (hips at top of legs).
   const pelvis = grp(0, A.legLen, 0)
   root.add(pelvis)
-  const pelvisMesh = sphere(1, 0x83838b, 14)
+  const pelvisMesh = sphere(1, PERSON_LOWER, 14)
   pelvisMesh.name = 'pPelvis'
   pelvisMesh.scale.set(A.hipW * 0.5, t * 0.077, A.hipZ * 0.5)
   pelvisMesh.position.y = -0.03 * t
@@ -202,7 +264,7 @@ function buildPerson(assetId: string, params?: Record<string, number | string>):
 
   // Lumbar core — a squashed sphere bridging pelvis↔torso so deep bends and
   // twists never open a seam.
-  const lumbar = sphere(1, 0x83838b, 12)
+  const lumbar = sphere(1, PERSON_TORSO, 12)
   lumbar.name = 'pLumbar'
   // Kept strictly inside the waist silhouette in Z (capped, half-shifted with
   // the belly) so it never inflates the back contour on fat builds.
@@ -212,7 +274,7 @@ function buildPerson(assetId: string, params?: Record<string, number | string>):
 
   // Waist/belly segment; bellyCenterZ shifts it forward (+Z) for fat builds
   // while the spine side stays put.
-  const waist = cyl(A.waistW * 0.5, A.waistW * 0.5, t * 0.32, 0x8f8f97)
+  const waist = cyl(A.waistW * 0.5, A.waistW * 0.5, t * 0.32, PERSON_TORSO)
   waist.name = 'pWaist'
   waist.scale.z = A.waistZ / A.waistW
   waist.position.set(0, 0.12 * t, A.bellyZ)
@@ -220,12 +282,12 @@ function buildPerson(assetId: string, params?: Record<string, number | string>):
 
   // Ribcage — lower cone tapering shoulder→waist + straight upper section
   // that carries the shoulder width measurement.
-  const ribLow = cyl(A.shoulderW * 0.49, A.waistW * 0.5, t * 0.3, 0x8f8f97)
+  const ribLow = cyl(A.shoulderW * 0.49, A.waistW * 0.5, t * 0.3, PERSON_TORSO)
   ribLow.name = 'pRibLow'
   ribLow.scale.z = A.chestZ / A.shoulderW
   ribLow.position.y = 0.43 * t
   torso.add(ribLow)
-  const ribUp = cyl(A.shoulderW * 0.5, A.shoulderW * 0.49, t * 0.22, 0x8f8f97)
+  const ribUp = cyl(A.shoulderW * 0.5, A.shoulderW * 0.49, t * 0.22, PERSON_TORSO)
   ribUp.name = 'pRibUp'
   ribUp.scale.z = A.chestZ / A.shoulderW
   ribUp.position.y = 0.69 * t
@@ -233,7 +295,7 @@ function buildPerson(assetId: string, params?: Record<string, number | string>):
 
   // Chest blend ellipsoid: prominent bust on the woman, subtle pec volume on
   // the man. Restrained — a single fused volume, not two spheres.
-  const bust = sphere(1, 0x90909a, 12)
+  const bust = sphere(1, PERSON_TORSO, 12)
   bust.name = 'pBust'
   bust.scale.set(A.headW * 0.55, A.headH * 0.3, A.bustZ + 0.045)
   bust.position.set(0, 0.54 * t, A.chestZ * 0.275)
@@ -244,15 +306,131 @@ function buildPerson(assetId: string, params?: Record<string, number | string>):
   const head = grp(0, 0.92 * t, 0)
   torso.add(head)
   const neckR = 0.05 * (A.targetH / 1.78)
-  const neck = cyl(neckR, neckR * 1.1, A.neckH, 0x83838b)
+  const neck = cyl(neckR, neckR * 1.1, A.neckH, PERSON_SKIN)
   neck.name = 'pNeck'
   neck.position.y = A.neckH * 0.5
   head.add(neck)
-  const headMesh = sphere(A.headH * 0.5, 0x94949c, 14)
+  const headMesh = sphere(A.headH * 0.5, PERSON_SKIN, 14)
   headMesh.name = 'pHead'
   headMesh.scale.set(A.headW / A.headH, 1, (A.headW / A.headH) * 0.92)
   headMesh.position.y = A.neckH + A.headH * 0.5
   head.add(headMesh)
+
+  // --- T3 surface layer: hair + face cue (rigid children of the head) -----
+  // Hair is silver for the elderly archetype or any explicit `grey` style,
+  // dark charcoal otherwise. Shells hug the ellipsoid head (same non-uniform
+  // scale as pHead) with their center dropped so the crown stays within
+  // 0.5mm of the scalp — hair never raises the total height.
+  const isSilverHair = A.isElderly || A.resolvedHair === 'grey'
+  const hairColor = isSilverHair ? PERSON_HAIR_SILVER : PERSON_HAIR_DARK
+  const headCenterY = A.neckH + A.headH * 0.5
+  const headR = A.headH * 0.5
+  const headSX = A.headW / A.headH
+  const headSZ = headSX * 0.92
+  const headZr = headR * headSZ
+  const scaleK = A.headH / 0.22 // ticket bun dims are quoted near headH ≈ 0.22
+
+  const addHairShell = (
+    name: string,
+    radiusDelta: number,
+    theta0: number,
+    theta1: number,
+    phiHalf: number | null // null = full azimuth, else half-angle around +Z (occiput)
+  ): THREE.Mesh => {
+    const geo = new THREE.SphereGeometry(
+      headR + radiusDelta,
+      16,
+      12,
+      phiHalf === null ? 0 : Math.PI / 2 - phiHalf,
+      phiHalf === null ? TAU : phiHalf * 2,
+      theta0,
+      Math.max(0.01, theta1 - theta0)
+    )
+    const m = new THREE.Mesh(geo, mat(hairColor))
+    m.name = name
+    m.scale.set(headSX, 1, headSZ)
+    m.position.y = headCenterY - (radiusDelta - 0.0005)
+    m.castShadow = true
+    m.receiveShadow = true
+    ;(m.userData as TintUserData).origColor = hairColor
+    head.add(m)
+    return m
+  }
+  // Rim latitude for a hairline/hem at `frac`·headH above (+) / below (−) the
+  // head center; keeps every shell seam shared with its cap.
+  const shellTheta = (frac: number, rd: number): number =>
+    Math.acos(Math.min(1, Math.max(-1, (frac * A.headH + (rd - 0.0005)) / (headR + rd))))
+
+  switch (A.resolvedHair) {
+    case 'bald': {
+      // Bare crown; a narrow horseshoe rim above the ears to the occiput.
+      addHairShell('pHairRim', 0.005, Math.PI * 0.42, Math.PI * 0.55, (95 * Math.PI) / 180)
+      break
+    }
+    case 'grey': {
+      // Short cap with the hairline receded ~10% of headH further, forced silver.
+      const t0 = shellTheta(0.26, 0.007)
+      addHairShell('pHairCap', 0.007, 0, t0, null)
+      addHairShell('pHairBack', 0.007, t0, shellTheta(-0.1, 0.007), (100 * Math.PI) / 180)
+      break
+    }
+    case 'bob': {
+      // Cap + side/back skirt whose hem stops above the jawline.
+      const t0 = shellTheta(0.16, 0.006)
+      addHairShell('pHairCap', 0.006, 0, t0, null)
+      addHairShell('pHairSkirt', 0.006, t0, shellTheta(-0.4, 0.006), (115 * Math.PI) / 180)
+      break
+    }
+    case 'bun': {
+      // Cap + occiput shell + low bun pressed against the back of the head —
+      // never above the crown, hem well clear of the jaw/neck line.
+      const t0 = shellTheta(0.16, 0.006)
+      addHairShell('pHairCap', 0.006, 0, t0, null)
+      addHairShell('pHairBack', 0.006, t0, shellTheta(-0.1, 0.006), (100 * Math.PI) / 180)
+      const bun = new THREE.Mesh(new THREE.SphereGeometry(1, 14, 12), mat(hairColor))
+      bun.name = 'pHairBun'
+      bun.scale.set(0.044 * scaleK, 0.038 * scaleK, 0.042 * scaleK)
+      bun.position.set(0, headCenterY - 0.05 * A.headH, headZr + 0.026 * scaleK)
+      bun.castShadow = true
+      bun.receiveShadow = true
+      ;(bun.userData as TintUserData).origColor = hairColor
+      head.add(bun)
+      break
+    }
+    default: {
+      // 'short' (+ auto): snug cap over crown and occiput, forehead bared to the brow.
+      const t0 = shellTheta(0.16, 0.007)
+      addHairShell('pHairCap', 0.007, 0, t0, null)
+      addHairShell('pHairBack', 0.007, t0, shellTheta(-0.1, 0.007), (100 * Math.PI) / 180)
+      break
+    }
+  }
+
+  // Minimal face cue: a small prism nose on the -Z face side (repo forward is
+  // -Z) protruding ~0.017m past the scalp plus a shallow brow ridge — enough
+  // to read heading in MCU/OTS framing, zero realistic features.
+  const noseDepth = 0.017 * scaleK + 0.05 * A.headH
+  const nose = new THREE.Mesh(
+    new THREE.BoxGeometry(0.15 * A.headW, 0.22 * A.headH, noseDepth),
+    mat(PERSON_SKIN)
+  )
+  nose.name = 'pNoseBridge'
+  nose.position.set(0, headCenterY - 0.02 * A.headH, -(headZr + 0.017 * scaleK) + noseDepth * 0.5)
+  nose.castShadow = true
+  nose.receiveShadow = true
+  ;(nose.userData as TintUserData).origColor = PERSON_SKIN
+  head.add(nose)
+  const browDepth = 0.03 * A.headH
+  const brow = new THREE.Mesh(
+    new THREE.BoxGeometry(0.52 * A.headW, 0.035 * A.headH, browDepth),
+    mat(PERSON_SKIN)
+  )
+  brow.name = 'pBrowRidge'
+  brow.position.set(0, headCenterY + 0.16 * A.headH, -(headZr * 0.947) - 0.006 * A.headH + browDepth * 0.5)
+  brow.castShadow = true
+  brow.receiveShadow = true
+  ;(brow.userData as TintUserData).origColor = PERSON_SKIN
+  head.add(brow)
 
   // Arms — tapered (deltoid → wrist), pivoting inside the shoulder line.
   const upperArmLen = t * 0.5
@@ -278,16 +456,23 @@ function buildPerson(assetId: string, params?: Record<string, number | string>):
   const mkArm = (side: number) => {
     const shoulder = grp(side * shoulderPivotX, shoulderY, 0)
     torso.add(shoulder)
-    const upper = cyl(A.upperArmR * 1.02, A.upperArmR * 0.9, upperArmLen, 0x88888f)
+    const upper = cyl(A.upperArmR * 1.02, A.upperArmR * 0.9, upperArmLen, PERSON_TORSO)
     upper.name = `pArmUpper_${side < 0 ? 'L' : 'R'}`
     upper.position.y = -upperArmLen * 0.5
     shoulder.add(upper)
     const elbow = grp(0, -upperArmLen, 0)
     shoulder.add(elbow)
-    const lower = cyl(A.upperArmR * 0.84, A.lowerArmR, lowerArmLen, 0x8c8c94)
+    const lower = cyl(A.upperArmR * 0.84, A.lowerArmR, lowerArmLen, PERSON_SKIN)
     lower.name = `pArmLower_${side < 0 ? 'L' : 'R'}`
     lower.position.y = -lowerArmLen * 0.5
     elbow.add(lower)
+    // Mitten hand riding the wrist (bare-skin slot; stays inside the arm's
+    // resting silhouette).
+    const hand = sphere(A.lowerArmR * 0.95, PERSON_SKIN, 10)
+    hand.name = `pHand_${side < 0 ? 'L' : 'R'}`
+    hand.scale.set(0.9, 1.35, 1.1)
+    hand.position.y = -(lowerArmLen + A.lowerArmR * 0.55)
+    elbow.add(hand)
     return { shoulder, elbow }
   }
   const armL = mkArm(-1)
@@ -300,17 +485,17 @@ function buildPerson(assetId: string, params?: Record<string, number | string>):
   const mkLeg = (side: number) => {
     const hip = grp(side * hipX, 0, 0)
     pelvis.add(hip)
-    const upper = cyl(A.thighR * 1.05, A.thighR * 0.86, A.thighLen, 0x86868e)
+    const upper = cyl(A.thighR * 1.05, A.thighR * 0.86, A.thighLen, PERSON_LOWER)
     upper.name = `pThigh_${side < 0 ? 'L' : 'R'}`
     upper.position.y = -A.thighLen * 0.5
     hip.add(upper)
     const knee = grp(0, -A.thighLen, 0)
     hip.add(knee)
-    const lower = cyl(A.thighR * 0.72, A.calfR, A.shinLen, 0x8a8a92)
+    const lower = cyl(A.thighR * 0.72, A.calfR, A.shinLen, PERSON_LOWER)
     lower.name = `pShin_${side < 0 ? 'L' : 'R'}`
     lower.position.y = -A.shinLen * 0.5
     knee.add(lower)
-    const foot = box(A.thighR * 2.2, A.footH, footLen, 0x6f6f76)
+    const foot = box(A.thighR * 2.2, A.footH, footLen, PERSON_SHOE)
     foot.name = `pFoot_${side < 0 ? 'L' : 'R'}`
     foot.geometry.translate(0, A.footH * 0.5, 0)
     foot.position.set(0, -A.shinLen, -footLen * 0.22)
@@ -354,7 +539,18 @@ function buildPerson(assetId: string, params?: Record<string, number | string>):
     elderly: A.isElderly
   }
 
-  const setTint = makeSetTint(group)
+  // Muted clay tint from params.color (torso zone only; every other slot
+  // stays strictly neutral). Invalid/empty values are ignored — the figure
+  // then remains 100% pure gray.
+  if (A.rawColor) applyMutedTorsoTint(group, A.rawColor)
+
+  // T3: `label.color` no longer paints the figure — `params.color` is the
+  // only tint channel (handled above). Person setTint is deliberately inert
+  // so the SceneManager/gltf label-tint pass can never wash the body with a
+  // full lerp like the legacy makeSetTint did.
+  const setTint = (color: string | null): void => {
+    void color
+  }
   const animate = (input: AnimInput) => animatePerson(j, input)
   // Prime a neutral pose.
   animate({ gait: 'stand', phase: 0, speed: 0, distance: 0, time: 0 })
