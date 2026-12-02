@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest'
 import * as THREE from 'three'
 import { attachHumanoidRigDriver, mapHumanoidBones } from '../humanoidRigDriver'
 import { buildHairAttachment, RIG_HAIR_STYLES } from '../hairAttachments'
+import type { AnimInput } from '../builders'
 import type { GaitId } from '@engine/types'
 
 // ---------------------------------------------------------------------------
@@ -539,5 +540,266 @@ describe('driver report', () => {
     expect(driver!.mappedBones.length).toBe(15)
     expect(driver!.mappedBones).toContain('hips')
     expect(driver!.mappedBones).toContain('footR')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Turn invariance / raised-stage clamping / full-skeleton restore
+//
+// A dedicated rig builder: exact logical bone names, OPTIONAL clavicles that
+// carry the arms (Mixamo style), an A-Pose arm spread so the mocap shoulder
+// compensation engages, an unmapped finger bone the mixer can dirty up, and
+// foot meshes whose bounding box sits exactly ON the lowest bone (so the
+// sole offset is exactly 0 and the clamp plants the BONE at local y=0).
+// ---------------------------------------------------------------------------
+
+function makeFullRig(opts?: { feetMeshes?: boolean }): {
+  scene: THREE.Group
+  bones: Record<string, THREE.Bone>
+} {
+  const scene = new THREE.Group()
+  scene.name = 'glbScene'
+  const bones: Record<string, THREE.Bone> = {}
+  const add = (name: string, parent: THREE.Object3D, pos: [number, number, number]): THREE.Bone => {
+    const bone = new THREE.Bone()
+    bone.name = name
+    bone.position.set(...pos)
+    parent.add(bone)
+    bones[name] = bone
+    return bone
+  }
+  const hips = add('hips', scene, [0, 1.0, 0])
+  const spine = add('spine', hips, [0, 0.12, 0])
+  const chest = add('chest', spine, [0, 0.14, 0])
+  const neck = add('neck', chest, [0, 0.2, 0])
+  add('head', neck, [0, 0.12, 0])
+  const clavL = add('clavicleL', chest, [0.02, 0.16, 0])
+  const clavR = add('clavicleR', chest, [-0.02, 0.16, 0])
+  const armL = add('upperArmL', clavL, [0.04, -0.02, 0])
+  const armR = add('upperArmR', clavR, [-0.04, -0.02, 0])
+  const foreL = add('foreArmL', armL, [0.22, -0.13, 0]) // ~59° A-Pose spread
+  const foreR = add('foreArmR', armR, [-0.22, -0.13, 0])
+  add('FingerL1', foreL, [0.04, -0.09, 0]) // deliberately unmapped by the rig
+  add('FingerR1', foreR, [-0.04, -0.09, 0])
+  const thighL = add('thighL', hips, [0.09, -0.06, 0])
+  const thighR = add('thighR', hips, [-0.09, -0.06, 0])
+  const shinL = add('shinL', thighL, [0, -0.44, 0])
+  const shinR = add('shinR', thighR, [0, -0.44, 0])
+  const footL = add('footL', shinL, [0, -0.44, 0])
+  const footR = add('footR', shinR, [0, -0.44, 0])
+  if (opts?.feetMeshes !== false) {
+    // Foot mesh whose geometry bbox spans y ∈ [0, 0.06] in bone-local space,
+    // i.e. its bottom sits exactly ON the bone origin → soleOffset === 0.
+    const footGeo = new THREE.BoxGeometry(0.12, 0.06, 0.26)
+    footGeo.translate(0, 0.03, -0.04)
+    for (const foot of [footL, footR]) foot.add(new THREE.Mesh(footGeo))
+  }
+  scene.updateMatrixWorld(true)
+  return { scene, bones }
+}
+
+function captureLocalQuats(bones: Record<string, THREE.Bone>): Map<string, THREE.Quaternion> {
+  const out = new Map<string, THREE.Quaternion>()
+  for (const [name, bone] of Object.entries(bones)) out.set(name, bone.quaternion.clone())
+  return out
+}
+
+describe('turn invariance — world heading must never leak into the pose', () => {
+  // Full 18-channel overrides: FWD-axis channels too, so a flipped facing or
+  // armSide measurement (both read the L/R shoulder axis) would show up.
+  const OVERRIDES: AnimInput = {
+    gait: 'stand',
+    phase: 0,
+    speed: 0,
+    distance: 0,
+    time: 0.25,
+    overrides: {
+      shoulderLX: 0.5,
+      shoulderRX: -0.4,
+      shoulderLZ: 0.3,
+      shoulderRZ: -0.25,
+      elbowL: 0.6,
+      elbowR: 0.5,
+      hipLX: 0.4,
+      hipRX: -0.3,
+      hipLZ: 0.2,
+      hipRZ: -0.15,
+      kneeL: 0.5,
+      kneeR: 0.4,
+      torsoX: 0.15,
+      torsoY: 0.1,
+      torsoZ: -0.12,
+      headX: 0.2,
+      headY: 0.15,
+      headZ: -0.1
+    }
+  }
+  const INPUTS: AnimInput[] = [
+    { gait: 'walk', phase: 0.31, speed: 1.4, distance: 0.2, time: 0.25 },
+    { gait: 'crouch', phase: 0.31, speed: 0, distance: 0, time: 0.25 },
+    { gait: 'sit', phase: 0, speed: 0, distance: 0, time: 0.25 },
+    OVERRIDES
+  ]
+
+  it('drives identical LOCAL bone quaternions under parent yaw 0 / 90° / 180°', () => {
+    const captures = [0, Math.PI / 2, Math.PI].map((rotY) => {
+      const root = new THREE.Group()
+      root.rotation.y = rotY
+      const rig = makeFullRig()
+      root.add(rig.scene)
+      const driver = attachHumanoidRigDriver(rig.scene)
+      expect(driver).not.toBeNull()
+      return INPUTS.map((input) => {
+        driver!.animate(input)
+        return captureLocalQuats(rig.bones)
+      })
+    })
+    const [base, quarter, half] = captures
+    for (let pose = 0; pose < INPUTS.length; pose++) {
+      for (const [name, q0] of base![pose]!) {
+        expect(quarter![pose]!.get(name)!.angleTo(q0)).toBeLessThan(1e-5)
+        expect(half![pose]!.get(name)!.angleTo(q0)).toBeLessThan(1e-5)
+      }
+    }
+  })
+})
+
+describe('ground clamp on a raised / scaled stage', () => {
+  it('plants the lowest bone at parent-local y=0 with the root at y=3.5 and 1.25x', () => {
+    const root = new THREE.Group()
+    root.position.set(2, 3.5, -1)
+    root.scale.setScalar(1.25)
+    const rig = makeFullRig()
+    root.add(rig.scene)
+    const driver = attachHumanoidRigDriver(rig.scene)
+    expect(driver).not.toBeNull()
+    const parentInv = root.matrixWorld.clone().invert()
+    const localY = (bone: THREE.Bone): number =>
+      new THREE.Vector3().setFromMatrixPosition(bone.matrixWorld).applyMatrix4(parentInv).y
+    const worldY = (bone: THREE.Bone): number =>
+      new THREE.Vector3().setFromMatrixPosition(bone.matrixWorld).y
+    const inputs: AnimInput[] = [
+      { gait: 'walk', phase: 0.3, speed: 1.3, distance: 0.4, time: 0.8 },
+      { gait: 'crouch', phase: 0, speed: 0, distance: 0, time: 0.8 },
+      { gait: 'sit', phase: 0, speed: 0, distance: 0, time: 0.8 }
+    ]
+    for (const input of inputs) {
+      driver!.animate(input)
+      root.updateMatrixWorld(true)
+      const footL = rig.bones['footL']!
+      const footR = rig.bones['footR']!
+      // Sole offset is exactly 0 in this rig → the LOWEST foot (during a
+      // walk stride the other leg swings through the air) sits on the stage
+      // floor in the root's LOCAL frame…
+      expect(Math.min(localY(footL), localY(footR))).toBeCloseTo(0, 5)
+      // …and the whole figure rides the mezzanine instead of teleporting
+      // back down to world y=0.
+      expect(worldY(footL)).toBeGreaterThan(3.4)
+      expect(worldY(footR)).toBeGreaterThan(3.4)
+    }
+  })
+})
+
+describe('mocap compensation stacking + full-skeleton bind restore', () => {
+  function walkClip(): THREE.AnimationClip {
+    const keys = (axis: THREE.Vector3, angles: number[]): number[] => {
+      const flat: number[] = []
+      for (const a of angles) {
+        flat.push(...new THREE.Quaternion().setFromAxisAngle(axis, a).toArray())
+      }
+      return flat
+    }
+    const T = [0, 0.25, 0.5, 0.75, 1]
+    return new THREE.AnimationClip('Walk', 1, [
+      new THREE.QuaternionKeyframeTrack(
+        'upperArmL.quaternion',
+        T,
+        keys(new THREE.Vector3(0, 0, 1), [0.35, -0.35, 0.35, -0.35, 0.35])
+      ),
+      new THREE.QuaternionKeyframeTrack(
+        'thighL.quaternion',
+        T,
+        keys(new THREE.Vector3(1, 0, 0), [0.25, -0.25, 0.25, -0.25, 0.25])
+      ),
+      // Unmapped finger bone — AnimationMixer writes it, so a bind map that
+      // only captures mapped bones leaves it dirty after locomotion stops.
+      new THREE.QuaternionKeyframeTrack(
+        'FingerL1.quaternion',
+        T,
+        keys(new THREE.Vector3(1, 0, 0), [0.6, 0.1, 0.6, 0.1, 0.6])
+      )
+    ])
+  }
+
+  it('keeps the sampled arm swing alive under the +14°/-12° compensation and restores every bone on stand', () => {
+    const rig = makeFullRig() // A-Pose arms + clavicles → compensation active
+    const driver = attachHumanoidRigDriver(rig.scene, undefined, [walkClip()])
+    expect(driver).not.toBeNull()
+    const fingerBind = rig.bones['FingerL1']!.quaternion.clone()
+    const walk = (time: number): void => {
+      driver!.animate({ gait: 'walk', phase: 0.3, speed: 1.3, distance: 0.4, time })
+    }
+    walk(0.05)
+    const swingA = rig.bones['upperArmL']!.quaternion.clone()
+    const fingerMocap = rig.bones['FingerL1']!.quaternion.clone()
+    walk(0.375)
+    const swingB = rig.bones['upperArmL']!.quaternion.clone()
+    // The A-Pose shoulder compensation must STACK on the sampled mocap pose,
+    // not pin the arm to a constant bind+comp: the swing varies with time.
+    expect(swingA.angleTo(swingB)).toBeGreaterThan(0.1)
+    // Sanity: the mixer really did write the unmapped finger bone…
+    expect(fingerMocap.angleTo(fingerBind)).toBeGreaterThan(0.05)
+    // …and switching back to stand must undo it (full-skeleton bind map).
+    driver!.animate({ gait: 'stand', phase: 0, speed: 0, distance: 0, time: 1.25 })
+    expect(rig.bones['FingerL1']!.quaternion.angleTo(fingerBind)).toBeLessThan(1e-6)
+    // The arm itself returns to the procedural stand pose (bind + tuck).
+    const armStand = rig.bones['upperArmL']!.quaternion.clone()
+    expect(armStand.angleTo(swingA)).toBeGreaterThan(0.05)
+  })
+})
+
+describe('heavy build with clavicle bones', () => {
+  it('keeps the upper-arm world X/Z scale at 1.0 when clavicles carry the arms', () => {
+    const rig = makeFullRig()
+    const driver = attachHumanoidRigDriver(rig.scene, { bodyType: 'heavy' })
+    expect(driver).not.toBeNull()
+    driver!.animate({ gait: 'stand', phase: 0, speed: 0, distance: 0, time: 0 })
+    rig.scene.updateMatrixWorld(true)
+    const worldScale = (bone: THREE.Bone): THREE.Vector3 => {
+      const s = new THREE.Vector3()
+      bone.matrixWorld.decompose(new THREE.Vector3(), new THREE.Quaternion(), s)
+      return s
+    }
+    // The clavicles themselves carry the exact 1/1.16 local compensation…
+    const HEAVY_TRUNK_W = 1.16
+    expect(rig.bones['clavicleL']!.scale.x).toBeCloseTo(1 / HEAVY_TRUNK_W, 5)
+    expect(rig.bones['clavicleR']!.scale.z).toBeCloseTo(1 / HEAVY_TRUNK_W, 5)
+    // …so the widened trunk no longer stretches the arms sideways.
+    const uaL = worldScale(rig.bones['upperArmL']!)
+    const uaR = worldScale(rig.bones['upperArmR']!)
+    expect(uaL.x).toBeCloseTo(1, 5)
+    expect(uaL.z).toBeCloseTo(1, 5)
+    expect(uaR.x).toBeCloseTo(1, 5)
+    expect(uaR.z).toBeCloseTo(1, 5)
+  })
+})
+
+describe('bone-only rig NaN guard', () => {
+  it('survives a rig without any mesh: finite grounding instead of NaN/Infinity', () => {
+    const rig = makeFullRig({ feetMeshes: false })
+    const driver = attachHumanoidRigDriver(rig.scene)
+    expect(driver).not.toBeNull()
+    driver!.animate({ gait: 'walk', phase: 0.3, speed: 1.3, distance: 0.4, time: 0.5 })
+    expect(Number.isFinite(rig.scene.position.y)).toBe(true)
+    rig.scene.updateMatrixWorld(true)
+    let minY = Infinity
+    for (const bone of Object.values(rig.bones)) {
+      const y = new THREE.Vector3().setFromMatrixPosition(bone.matrixWorld).y
+      expect(Number.isFinite(y)).toBe(true)
+      minY = Math.min(minY, y)
+    }
+    // With the empty bind box falling back to soleOffset 0, the lowest bone
+    // still plants exactly on the floor.
+    expect(minY).toBeGreaterThanOrEqual(-1e-6)
   })
 })

@@ -13,12 +13,16 @@
  * MODEL-SPACE axis (character forward / right / up), then converted to the
  * bone's local quaternion with the strict conjugated formula
  *
- *     Q_new_local = Q_parent^-1 * R_model * Q_parent * Q_bind_local
+ *     Q_new_local = Q_parent^-1 * R_model * Q_parent * Q_current_local
  *
- * applied parent-first, after restoring every bone to its bind pose. This
- * is exact for any modeling software's bone rest orientation and any
- * cm/m skeleton scaling — no per-rig axis probing, no inverted crouches,
- * no backwards-folded knees.
+ * applied parent-first. `Q_parent` is the parent's orientation relative to
+ * the MODEL frame (the scene node) — never the world — so an entity root
+ * heading never shears the pose, and `Q_current` is whatever the bone is
+ * wearing this frame (bind pose, or the mocap sample AnimationMixer just
+ * wrote, so gait/overrides stack on top of the capture). This is exact for
+ * any modeling software's bone rest orientation and any cm/m skeleton
+ * scaling — no per-rig axis probing, no inverted crouches, no
+ * backwards-folded knees.
  *
  * Extras layered on top of the raw rig:
  *   - Clean matte clay material (params.keepMaterial keeps the source).
@@ -235,12 +239,12 @@ export interface HumanoidRigDriver {
  * from the shoulder axis: the Left→Right arm vector IS the character's
  * right direction, and right = (-facing, 0, 0).
  */
-function detectFacingSign(map: HumanoidBoneMap): number {
+function detectFacingSign(map: HumanoidBoneMap, invModelMat: THREE.Matrix4): number {
   const l = map.upperArmL
   const r = map.upperArmR
   if (!l || !r) return 1
-  const p1 = new THREE.Vector3().setFromMatrixPosition(l.matrixWorld)
-  const p2 = new THREE.Vector3().setFromMatrixPosition(r.matrixWorld)
+  const p1 = new THREE.Vector3().setFromMatrixPosition(l.matrixWorld).applyMatrix4(invModelMat)
+  const p2 = new THREE.Vector3().setFromMatrixPosition(r.matrixWorld).applyMatrix4(invModelMat)
   const d = p2.sub(p1)
   if (Math.abs(d.x) < 1e-6) return 1
   return d.x > 0 ? -1 : 1
@@ -259,20 +263,34 @@ export function attachHumanoidRigDriver(
   if (!map) return null
 
   scene.updateWorldMatrix(true, true)
+  // MODEL-FRAME STRIPPING: every rig measurement below is expressed in the
+  // scene node's own coordinate frame — the same frame RIGHT/FWD/UP and the
+  // conjugation formula live in — never in the world. The outer entity
+  // root's heading (rotationY) would otherwise flip L/R arm detection and
+  // change the pose purely because the character turned in the world. With
+  // heading 0 (the classic load path) this matrix is the identity, so the
+  // measured numbers are exactly what they always were.
+  const invModelMat = scene.matrixWorld.clone().invert()
+  // Capture the REST pose of EVERY bone under the scene — not just the 14-16
+  // mapped ones. Mixamo GLBs carry 28-65 bones (fingers, toes, aux spine)
+  // and AnimationMixer writes ALL of them; unmapped bones would otherwise
+  // keep a dirty mocap pose forever after switching back to stand/sit.
   const bind = new Map<THREE.Bone, BindPose>()
-  for (const bone of Object.values(map) as THREE.Bone[]) {
+  scene.traverse((obj) => {
+    const bone = obj as THREE.Bone
+    if (!bone.isBone || bind.has(bone)) return
     bind.set(bone, {
       quaternion: bone.quaternion.clone(),
       position: bone.position.clone(),
       scale: bone.scale.clone()
     })
-  }
+  })
 
   // Facing: measured from the rig itself (falls back to the glTF default +Z).
   const facing =
     typeof params?.facingSign === 'number' && Math.abs(params.facingSign) === 1
       ? (params.facingSign as number)
-      : detectFacingSign(map)
+      : detectFacingSign(map, invModelMat)
   const RIGHT = new THREE.Vector3(-facing, 0, 0) // character's right, model space
   const FWD = new THREE.Vector3(0, 0, facing) // character's front, model space
   const UP = new THREE.Vector3(0, 1, 0)
@@ -301,8 +319,9 @@ export function attachHumanoidRigDriver(
       }
       ua.updateWorldMatrix(true, false)
       fa.updateWorldMatrix(true, false)
-      const p1 = new THREE.Vector3().setFromMatrixPosition(ua.matrixWorld)
-      const p2 = new THREE.Vector3().setFromMatrixPosition(fa.matrixWorld)
+      // Model-local positions: heading-invariant (see invModelMat above).
+      const p1 = new THREE.Vector3().setFromMatrixPosition(ua.matrixWorld).applyMatrix4(invModelMat)
+      const p2 = new THREE.Vector3().setFromMatrixPosition(fa.matrixWorld).applyMatrix4(invModelMat)
       const dx = p2.x - p1.x
       const dy = p2.y - p1.y
       armSide.set(key, dx >= 0 ? 1 : -1)
@@ -362,13 +381,24 @@ export function attachHumanoidRigDriver(
     }
   })
   if (!bindBoxTouched) bindBox.setFromObject(scene)
-  const baseHeight = Math.max(0.2, bindBox.max.y - bindBox.min.y)
+  // NaN / ∞ guards: bone-only rigs (or degenerate geometry) can leave the
+  // bind box empty and minBoneY at Infinity — fall back to a sane 1.7m
+  // figure height and a zero sole offset instead of poisoning every
+  // subsequent matrix with NaN/±Infinity positions.
+  const bindMetricsOk =
+    bindBoxTouched &&
+    !bindBox.isEmpty() &&
+    Number.isFinite(bindBox.min.y) &&
+    Number.isFinite(bindBox.max.y)
   let minBoneY = Infinity
   for (const bone of Object.values(map) as THREE.Bone[]) {
     const y = new THREE.Vector3().setFromMatrixPosition(bone.matrixWorld).y
     if (y < minBoneY) minBoneY = y
   }
-  const soleOffset = bindBox.min.y - minBoneY
+  let baseHeight = bindMetricsOk ? Math.max(0.2, bindBox.max.y - bindBox.min.y) : 1.7
+  if (!Number.isFinite(baseHeight) || baseHeight < 0.2) baseHeight = 1.7
+  let soleOffset = bindMetricsOk && Number.isFinite(minBoneY) ? bindBox.min.y - minBoneY : 0
+  if (!Number.isFinite(soleOffset)) soleOffset = 0
 
   // Height normalization: rescale the whole model, clamp to [0.75, 2.30].
   let heightScale = 1
@@ -442,7 +472,17 @@ export function attachHumanoidRigDriver(
   // bind length — no 2-meter gibbon arms, no squashed skulls.
   const buildScale = resolveBuildScale(params)
   const trunkW = trunkWidthOf(buildScale, params?.bodyType ?? params?.build)
-  const COMPENSATED: HumanoidBoneName[] = ['neck', 'head', 'upperArmL', 'upperArmR']
+  // Clavicles count too: on Mixamo-style rigs the arms hang off the
+  // clavicles, and an uncompensated clavicle would let the widened trunk
+  // stretch the whole shoulder girdle (and with it the arms) sideways.
+  const COMPENSATED: HumanoidBoneName[] = [
+    'neck',
+    'head',
+    'clavicleL',
+    'clavicleR',
+    'upperArmL',
+    'upperArmR'
+  ]
 
   const applyBuild = (): void => {
     const trunkRoot = (map.hips ?? map.spine ?? map.chest) as THREE.Bone | undefined
@@ -702,22 +742,41 @@ export function attachHumanoidRigDriver(
 
     // 4. Conjugated application, parent-first: for every bone with a
     //    pending model-space rotation R:
-    //        Q_local = Q_parent^-1 * R * Q_parent * Q_bind
-    //    Q_parent is read from the parent's freshly updated world matrix,
-    //    which (because of the ordering) already contains ITS new pose.
+    //        Q_local = Q_parent^-1 * R * Q_parent * Q_current
+    //    Q_parent is the parent's orientation relative to the MODEL frame
+    //    (the scene node) — never the raw world quaternion, which would
+    //    drag the outer entity root's heading (rotationY) into the
+    //    conjugation and shear legs/arms sideways the moment the character
+    //    turns. The scene's own quaternion is reset first so a lie/fall
+    //    body pitch left over from the previous frame can't leak into the
+    //    frame either. Q_current (not the bind pose) is preserved as the
+    //    base pose: without mocap it IS the bind pose restored in step 1,
+    //    and during mocap playback it is what AnimationMixer just sampled —
+    //    so gait/override rotations and the A-Pose shoulder compensation
+    //    stack ON TOP of the capture instead of wiping the sampled swing
+    //    back to bind.
     const Qp = new THREE.Quaternion()
+    const curQ = new THREE.Quaternion()
+    const sceneWorldQInv = new THREE.Quaternion()
     const tmpV = new THREE.Vector3()
-    const tmpS = new THREE.Vector3()
+    const tmpMat = new THREE.Matrix4()
+    scene.quaternion.identity()
+    scene.updateWorldMatrix(true, false)
+    scene.getWorldQuaternion(sceneWorldQInv).invert()
     for (const bone of orderedBones) {
       const q = pending.get(bone)
       if (!q) continue
+      curQ.copy(bone.quaternion)
       const parentObj = bone.parent
       if (parentObj) {
         parentObj.updateWorldMatrix(true, false)
-        parentObj.matrixWorld.decompose(tmpV, Qp, tmpS)
-        bone.quaternion.copy(Qp).invert().multiply(q).multiply(Qp).multiply(bind.get(bone)!.quaternion)
+        parentObj.getWorldQuaternion(Qp)
+        // Strip the scene node's world rotation → pure model-local parent
+        // frame (exactly identity for a bone hanging off the scene root).
+        Qp.premultiply(sceneWorldQInv)
+        bone.quaternion.copy(Qp).invert().multiply(q).multiply(Qp).multiply(curQ)
       } else {
-        bone.quaternion.copy(q).multiply(bind.get(bone)!.quaternion)
+        bone.quaternion.copy(q).multiply(curQ)
       }
     }
     pending.clear()
@@ -726,16 +785,23 @@ export function attachHumanoidRigDriver(
     //    just the hips, so the entire figure pivots as a rigid body.
     scene.quaternion.setFromAxisAngle(RIGHT, bodyPitch)
 
-    // 6. Ground clamp: lowest mapped BONE world Y (Box3.setFromObject on a
-    //    SkinnedMesh only sees unscaled bind-pose vertices — bones are the
-    //    precise, pose-aware signal). Lift the model so the sole plane
-    //    rests exactly at y=0.
+    // 6. Ground clamp: lowest mapped BONE Y, measured in the SCENE PARENT's
+    //    local frame (Box3.setFromObject on a SkinnedMesh only sees unscaled
+    //    bind-pose vertices — bones are the precise, pose-aware signal).
+    //    Raw world Y would anchor the figure to the WORLD floor: with the
+    //    entity root on a mezzanine (parent y=3) or scaled (parent 1.25x)
+    //    the body would teleport to world y=0 or float through the stage.
+    //    Reset scene.position.y first, refresh the ancestor matrices, then
+    //    pull each bone back through the parent's inverse world matrix.
     scene.position.y = 0
+    if (scene.parent) scene.parent.updateWorldMatrix(true, false)
     scene.updateMatrixWorld(true)
+    const parentInv = scene.parent ? tmpMat.copy(scene.parent.matrixWorld).invert() : null
     let minY = Infinity
     for (const bone of Object.values(map) as THREE.Bone[]) {
-      const y = new THREE.Vector3().setFromMatrixPosition(bone.matrixWorld).y
-      if (y < minY) minY = y
+      tmpV.setFromMatrixPosition(bone.matrixWorld)
+      if (parentInv) tmpV.applyMatrix4(parentInv)
+      if (tmpV.y < minY) minY = tmpV.y
     }
     // Breathing bob for stand/gesture (same amplitude as builders).
     const bob =
