@@ -51,6 +51,8 @@ export type HumanoidBoneName =
   | 'chest'
   | 'neck'
   | 'head'
+  | 'clavicleL'
+  | 'clavicleR'
   | 'upperArmL'
   | 'upperArmR'
   | 'foreArmL'
@@ -84,8 +86,14 @@ const NAME_TABLE: Record<HumanoidBoneName, string[]> = {
   chest: ['chest', 'upperchest', 'spine02', 'spine2', 'spine03', 'spine3', 'ribcage', 'torso'],
   neck: ['neck', 'neck1', 'neck01'],
   head: ['head', 'head1', 'skull'],
-  upperArmL: ['upperarml', 'leftupperarm', 'leftarm', 'arml', 'upperarmleft', 'shoulderl', 'leftshoulder', 'claviculel', 'claviclel'],
-  upperArmR: ['upperarmr', 'rightupperarm', 'rightarm', 'armr', 'upperarmright', 'shoulderr', 'rightshoulder', 'claviculer', 'clavicler'],
+  // OPTIONAL clavicle/collar bones — MUST be matched BEFORE the upper-arm
+  // scan, never as an upperArm alias: on Mixamo rigs 'LeftShoulder' IS the
+  // clavicle and letting it grab upperArmL would drive the whole arm off
+  // the shoulder joint.
+  clavicleL: ['claviclel', 'leftclavicle', 'clavicleleft', 'claviculel', 'shoulderl', 'leftshoulder', 'collarboneleft'],
+  clavicleR: ['clavicler', 'rightclavicle', 'claviceright', 'claviculer', 'shoulderr', 'rightshoulder', 'collarboneright'],
+  upperArmL: ['upperarml', 'leftupperarm', 'leftarm', 'arml', 'upperarmleft'],
+  upperArmR: ['upperarmr', 'rightupperarm', 'rightarm', 'armr', 'upperarmright'],
   foreArmL: ['forearml', 'lowerarml', 'leftforearm', 'leftlowerarm', 'forearmleft', 'larml', 'elbowl', 'leftelbow'],
   foreArmR: ['forearmr', 'lowerarmr', 'rightforearm', 'rightlowerarm', 'forearmright', 'rarmr', 'elbowr', 'rightelbow'],
   thighL: ['thighl', 'upperlegl', 'uplegl', 'leftupleg', 'leftthigh', 'thighleft', 'femurl', 'leftfemur', 'upperlegleft'],
@@ -244,7 +252,8 @@ function detectFacingSign(map: HumanoidBoneMap): number {
  */
 export function attachHumanoidRigDriver(
   scene: THREE.Object3D,
-  params?: Record<string, number | string | boolean>
+  params?: Record<string, number | string | boolean>,
+  animations?: THREE.AnimationClip[]
 ): HumanoidRigDriver | null {
   const map = mapHumanoidBones(scene)
   if (!map) return null
@@ -268,24 +277,62 @@ export function attachHumanoidRigDriver(
   const FWD = new THREE.Vector3(0, 0, facing) // character's front, model space
   const UP = new THREE.Vector3(0, 1, 0)
 
-  // T-Pose detection + per-arm side sign, measured straight from the bind
-  // pose: a T-Pose has the forearm offset mostly HORIZONTAL (|dx| > |dy|).
+  // Arm-posture classification, measured straight from the bind pose: the
+  // angle between the upperArm→foreArm vector and the model DOWN axis
+  // (0, -1, 0). >65° is a real T-Pose (fold fully down); 10°–65° is an
+  // A-Pose (NEVER fold 68° — only a gentle tuck toward the natural
+  // standing carry, so A-Pose models are never raised or over-folded);
+  // ≤10° already hangs down (no correction).
+  const ARM_DOWN_FOLD_T = (14 * Math.PI) / 180 // T-Pose target: 14° off vertical
   const armSide = new Map<'upperArmL' | 'upperArmR', number>()
-  const tposeArms = new Set<'upperArmL' | 'upperArmR'>()
-  for (const key of ['upperArmL', 'upperArmR'] as const) {
-    const foreName = key === 'upperArmL' ? 'foreArmL' : 'foreArmR'
-    const ua = map[key]
-    const fa = map[foreName]
-    if (!ua || !fa) continue
-    ua.updateWorldMatrix(true, false)
-    fa.updateWorldMatrix(true, false)
-    const p1 = new THREE.Vector3().setFromMatrixPosition(ua.matrixWorld)
-    const p2 = new THREE.Vector3().setFromMatrixPosition(fa.matrixWorld)
-    const dx = p2.x - p1.x
-    const dy = p2.y - p1.y
-    armSide.set(key, dx >= 0 ? 1 : -1)
-    if (Math.abs(dx) > Math.abs(dy)) tposeArms.add(key)
+  const armFold = new Map<'upperArmL' | 'upperArmR', number>()
+  let bindIsAPose = false
+  {
+    const angles: number[] = []
+    for (const key of ['upperArmL', 'upperArmR'] as const) {
+      const foreName = key === 'upperArmL' ? 'foreArmL' : 'foreArmR'
+      const ua = map[key]
+      const fa = map[foreName]
+      if (!ua || !fa) {
+        armSide.set(key, key === 'upperArmL' ? -1 : 1)
+        armFold.set(key, 0)
+        angles.push(0)
+        continue
+      }
+      ua.updateWorldMatrix(true, false)
+      fa.updateWorldMatrix(true, false)
+      const p1 = new THREE.Vector3().setFromMatrixPosition(ua.matrixWorld)
+      const p2 = new THREE.Vector3().setFromMatrixPosition(fa.matrixWorld)
+      const dx = p2.x - p1.x
+      const dy = p2.y - p1.y
+      armSide.set(key, dx >= 0 ? 1 : -1)
+      const len = Math.hypot(dx, dy)
+      const ang = len < 1e-6 ? 0 : Math.acos(THREE.MathUtils.clamp(-dy / len, -1, 1))
+      angles.push(ang)
+      let fold = 0
+      if (ang > (65 * Math.PI) / 180) {
+        // True T-Pose: fold down until the arm is ~14° off vertical.
+        fold = ang - ARM_DOWN_FOLD_T
+      } else if (ang > (10 * Math.PI) / 180) {
+        // A-Pose: only a light tuck (≤20°) toward the natural carry — never
+        // a big fixed rotation, never any raise.
+        fold = Math.min((ang - (12 * Math.PI) / 180) * 0.35, (20 * Math.PI) / 180)
+      }
+      armFold.set(key, Math.max(0, fold))
+    }
+    bindIsAPose = angles.every((a) => a > (10 * Math.PI) / 180 && a <= (65 * Math.PI) / 180)
   }
+
+  // Built-in motion-capture playback (optional 3rd argument, fully
+  // backward compatible): when the caller passes AnimationClips (e.g. the
+  // GLTF's own gltf.animations) we pick a walk/run clip and sample it with
+  // an AnimationMixer at input.time whenever the gait asks for locomotion.
+  const mocapClip =
+    animations && animations.length > 0
+      ? (animations.find((c) => /walk|run/i.test(c.name)) ?? animations[0])
+      : null
+  const mixer = mocapClip ? new THREE.AnimationMixer(scene) : null
+  if (mixer && mocapClip) mixer.clipAction(mocapClip).play()
 
   // Base measurements from the RAW BIND-POSE geometry. Deliberately NOT
   // Box3.setFromObject(scene): on a SkinnedMesh that computes the skinned
@@ -335,10 +382,20 @@ export function attachHumanoidRigDriver(
   const bodyColor = mutedClay(typeof params?.color === 'string' ? params.color : null)
   const clay = new THREE.MeshStandardMaterial({
     color: bodyColor,
-    roughness: 0.72,
+    roughness: 0.78,
     metalness: 0.02,
-    flatShading: true
+    flatShading: false
   })
+  const clampPbr = (m: THREE.Material): THREE.Material => {
+    const sm = m as THREE.MeshStandardMaterial
+    if (sm.isMeshStandardMaterial) {
+      // No environment map in the viewport: clamp metalness DOWN and
+      // roughness UP so skin and dark fabrics stay bright and readable.
+      sm.metalness = Math.min(sm.metalness ?? 0, 0.15)
+      sm.roughness = Math.max(sm.roughness ?? 1, 0.45)
+    }
+    return m
+  }
   const meshes: (THREE.Mesh | THREE.SkinnedMesh)[] = []
   if (params?.keepMaterial !== true) {
     scene.traverse((obj) => {
@@ -347,23 +404,32 @@ export function attachHumanoidRigDriver(
       meshes.push(mesh as THREE.SkinnedMesh)
       mesh.material = clay
     })
-  } else if (typeof params?.color === 'string' && HEX_RE.test(params.color.trim())) {
-    // Even with kept materials, a valid color still tints softly.
-    const tint = mutedClay(params.color)
+  } else {
+    const wantsTint = typeof params?.color === 'string' && HEX_RE.test(params.color.trim())
     scene.traverse((obj) => {
       const mesh = obj as THREE.Mesh
       if (!(mesh.isMesh ?? false)) return
       meshes.push(mesh as THREE.SkinnedMesh)
-      const mats = Array.isArray(mesh.material) ? [...mesh.material] : [mesh.material]
-      mesh.material = mats.map((m) => {
-        const cm = (m as THREE.MeshStandardMaterial).clone()
-        if (cm.color) {
-          cm.userData.baseColor = cm.color.clone()
-          cm.color.lerp(tint, 0.5)
-        }
-        return cm
-      }) as THREE.Material | THREE.Material[]
+      if (!wantsTint) {
+        if (Array.isArray(mesh.material)) mesh.material = mesh.material.map(clampPbr)
+        else mesh.material = clampPbr(mesh.material as THREE.Material)
+      }
     })
+    if (wantsTint) {
+      // Even with kept materials, a valid color still tints softly.
+      const tint = mutedClay(params.color as string)
+      for (const mesh of meshes) {
+        const mats = Array.isArray(mesh.material) ? [...mesh.material] : [mesh.material]
+        mesh.material = mats.map((m) => {
+          const cm = clampPbr((m as THREE.MeshStandardMaterial).clone()) as THREE.MeshStandardMaterial
+          if (cm.color) {
+            cm.userData.baseColor = cm.color.clone()
+            cm.color.lerp(tint, 0.5)
+          }
+          return cm
+        }) as THREE.Material | THREE.Material[]
+      }
+    }
   }
 
   // --- Build (fat/thin) -----------------------------------------------------
@@ -477,7 +543,15 @@ export function attachHumanoidRigDriver(
     const swing = Math.sin(p * Math.PI * 2)
     let bodyPitch = 0 // root pitch about the model RIGHT axis (lie/fall)
 
-    switch (input.gait) {
+    // Built-in motion-capture playback: when the caller supplied clips and
+    // the gait asks for locomotion, the sampled mocap replaces the
+    // procedural pose entirely (overrides still stack on top).
+    const mocapActive =
+      mixer != null &&
+      (input.gait === 'walk' || input.gait === 'jog' || input.gait === 'run')
+    if (mocapActive) mixer!.setTime(input.time)
+
+    if (!mocapActive) switch (input.gait) {
       case 'stand':
       case 'gesture': {
         if (input.gait === 'gesture') {
@@ -490,17 +564,32 @@ export function attachHumanoidRigDriver(
       case 'walk':
       case 'jog':
       case 'run': {
-        const amp = input.gait === 'walk' ? 0.5 : input.gait === 'jog' ? 0.8 : 1.1
+        // Natural biomechanical gait: modest leg swing, knees flexing only
+        // during the swing-through phase, arms counter-swing gently,
+        // elbows stay softly bent, chest counter-twists a touch — no
+        // exaggerated back-kicks, no windmilling arms.
+        const amp = input.gait === 'walk' ? 0.33 : input.gait === 'jog' ? 0.8 : 1.1
+        const kneeAmp = input.gait === 'walk' ? 0.48 : input.gait === 'jog' ? 0.7 : 0.95
+        const armAmp = input.gait === 'walk' ? 0.2 : input.gait === 'jog' ? 0.55 : 0.8
+        const twistAmp = input.gait === 'walk' ? 0.06 : input.gait === 'jog' ? 0.1 : 0.14
+        const cyc = p * Math.PI * 2
         const legAngle = swing * amp
+        const kneeL = Math.max(0, Math.sin(cyc - 0.65)) * kneeAmp
+        const kneeR = Math.max(0, Math.sin(cyc - 0.65 + Math.PI)) * kneeAmp
         mrot('thighL', RIGHT, legAngle)
         mrot('thighR', RIGHT, -legAngle)
-        // Rear leg knee flexes (foot kicks up behind): absolute shin angle.
-        mrot('shinL', RIGHT, legAngle - Math.max(0, -swing) * 0.8)
-        mrot('shinR', RIGHT, -legAngle - Math.max(0, swing) * 0.8)
-        mrot('upperArmL', RIGHT, -legAngle * 0.8)
-        mrot('upperArmR', RIGHT, legAngle * 0.8)
-        mrot('foreArmL', RIGHT, -0.3)
-        mrot('foreArmR', RIGHT, -0.3)
+        // Absolute shin angles: hip flexion minus knee flexion (≥ 0 flex).
+        mrot('shinL', RIGHT, legAngle - kneeL)
+        mrot('shinR', RIGHT, -legAngle - kneeR)
+        // Arms counter-swing lightly; elbows keep a soft 0.08–0.24 bend.
+        mrot('upperArmL', RIGHT, (-legAngle / amp) * armAmp)
+        mrot('upperArmR', RIGHT, (legAngle / amp) * armAmp)
+        const foreBase = input.gait === 'walk' ? 0.16 : 0.3
+        const foreWave = input.gait === 'walk' ? 0.08 : 0.1
+        mrot('foreArmL', RIGHT, -(foreBase + swing * foreWave))
+        mrot('foreArmR', RIGHT, -(foreBase - swing * foreWave))
+        // Chest gently counter-twists against the pelvis.
+        mrot('chest', UP, -swing * twistAmp)
         if (input.gait === 'run') {
           mrot('spine', RIGHT, 0.09)
           mrot('chest', RIGHT, 0.09)
@@ -556,15 +645,31 @@ export function attachHumanoidRigDriver(
       }
     }
 
-    // Natural stance: T-Pose arms folded down against the sides. Rotation
-    // is about the model FORWARD axis; the sign is derived from which side
-    // of the body the arm is actually on (measured at attach time).
+    // Natural stance: T-Pose arms folded down against the sides (only for
+    // a measured bind angle > 65°); an A-Pose bind only gets a light tuck.
+    // Skipped during mocap playback — the clavicle/upper-arm compensation
+    // below handles the A-Pose shoulder drop instead. Rotation is about the
+    // model FORWARD axis; the sign derives from the measured arm side.
     for (const key of ['upperArmL', 'upperArmR'] as const) {
+      if (mocapActive) break
       const s = armSide.get(key) ?? (key === 'upperArmL' ? -1 : 1)
-      if (tposeArms.has(key)) {
-        mrot(key, FWD, -facing * s * ((68 * Math.PI) / 180)) // ±68° down from the T — keeps arms clear of the ribcage
-      }
+      const fold = armFold.get(key) ?? 0
+      if (fold > 0) mrot(key, FWD, -facing * s * fold)
       mrot(key, FWD, facing * s * 0.12) // slight outward spread
+    }
+
+    // Mocap anti-slouch compensation: Mixamo capture recorded on a T-Pose
+    // rig, played back on an A-Pose model, sinks the shoulders (slumped
+    // look). Lift the clavicles +14° along the model FORWARD axis and
+    // counter-rotate the upper arms -12° to cancel, keeping the hands on
+    // their mocap trajectory.
+    if (mocapActive && bindIsAPose) {
+      for (const side of ['L', 'R'] as const) {
+        const key: 'upperArmL' | 'upperArmR' = side === 'L' ? 'upperArmL' : 'upperArmR'
+        const s = armSide.get(key) ?? (side === 'L' ? -1 : 1)
+        mrot(side === 'L' ? 'clavicleL' : 'clavicleR', FWD, facing * s * ((14 * Math.PI) / 180))
+        mrot(key, FWD, -facing * s * ((12 * Math.PI) / 180))
+      }
     }
 
     // 3. Manual joint overrides on top of the gait (18 channels, same keys

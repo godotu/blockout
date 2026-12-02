@@ -113,8 +113,8 @@ const MAKEHUMAN: Record<string, string> = {
   chest: 'spine02',
   neck: 'neck',
   head: 'head',
-  upperArmL: 'clavicle_l',
-  upperArmR: 'clavicle_r',
+  upperArmL: 'upperarm_l',
+  upperArmR: 'upperarm_r',
   foreArmL: 'lowerarm_l',
   foreArmR: 'lowerarm_r',
   thighL: 'thigh_l',
@@ -318,6 +318,188 @@ describe('hair attachments', () => {
     const dm = (dark.children[0]! as THREE.Mesh).material as THREE.MeshLambertMaterial
     const sm = (silver.children[0]! as THREE.Mesh).material as THREE.MeshLambertMaterial
     expect(sm.color.getHex()).not.toBe(dm.color.getHex())
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Clavicle vs upper-arm disambiguation
+// ---------------------------------------------------------------------------
+
+describe('clavicle / upperArm mapping', () => {
+  it('Mixamo LeftShoulder never preempts LeftArm for upperArmL', () => {
+    const rig = makeRig(MIXAMO)
+    // A real Mixamo skeleton carries LeftShoulder/RightShoulder clavicles
+    // between the spine and the arms.
+    const clavL = new THREE.Bone()
+    clavL.name = 'mixamorig:LeftShoulder'
+    clavL.position.set(-0.1, 0.02, 0)
+    const clavR = new THREE.Bone()
+    clavR.name = 'mixamorig:RightShoulder'
+    clavR.position.set(0.1, 0.02, 0)
+    rig.bones['chest']!.add(clavL)
+    rig.bones['chest']!.add(clavR)
+    rig.group.updateMatrixWorld(true)
+    const map = mapHumanoidBones(rig.group)
+    expect(map).not.toBeNull()
+    expect(map!.upperArmL!.name).toBe('mixamorig:LeftArm')
+    expect(map!.upperArmR!.name).toBe('mixamorig:RightArm')
+    // The clavicles are still captured — as optional logical bones.
+    expect(map!.clavicleL).toBe(clavL)
+    expect(map!.clavicleR).toBe(clavR)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// A-Pose / T-Pose arm adaptation
+// ---------------------------------------------------------------------------
+
+/** Tip direction of the left forearm relative to the shoulder, model space. */
+function leftArmAngleFromDown(group: THREE.Group, bones: Record<string, THREE.Bone>): number {
+  group.updateMatrixWorld(true)
+  const s = new THREE.Vector3().setFromMatrixPosition(bones['upperArmL']!.matrixWorld)
+  const e = new THREE.Vector3().setFromMatrixPosition(bones['foreArmL']!.matrixWorld)
+  const d = e.sub(s)
+  const len = d.length()
+  return len < 1e-6 ? 0 : Math.acos(THREE.MathUtils.clamp(-d.y / len, -1, 1))
+}
+
+describe('A-Pose / T-Pose arm adaptation', () => {
+  it('a true T-Pose bind folds the arms down to ~14° off vertical', () => {
+    const rig = makeRig(MESH2MOTION)
+    // Turn the straight-down test arms into a T: elbow offset sideways.
+    rig.bones['foreArmL']!.position.set(-0.3, 0, 0)
+    rig.bones['foreArmR']!.position.set(0.3, 0, 0)
+    const driver = attachHumanoidRigDriver(rig.group)
+    expect(driver).not.toBeNull()
+    driver!.animate(STAND)
+    const ang = leftArmAngleFromDown(rig.group, rig.bones)
+    expect(ang).toBeGreaterThan((4 * Math.PI) / 180)
+    expect(ang).toBeLessThan((28 * Math.PI) / 180)
+  })
+
+  it('an A-Pose bind is never 68°-folded (no raised / over-folded arms)', () => {
+    const rig = makeRig(MESH2MOTION)
+    // Classic A-Pose: ~45° from vertical.
+    rig.bones['foreArmL']!.position.set(-0.21, -0.21, 0)
+    rig.bones['foreArmR']!.position.set(0.21, -0.21, 0)
+    const bindAngle = leftArmAngleFromDown(rig.group, rig.bones)
+    expect(bindAngle).toBeGreaterThan((40 * Math.PI) / 180)
+    const driver = attachHumanoidRigDriver(rig.group)
+    expect(driver).not.toBeNull()
+    driver!.animate(STAND)
+    const ang = leftArmAngleFromDown(rig.group, rig.bones)
+    // Only a gentle tuck — the arm stays well BELOW horizontal (i.e. it was
+    // never folded up past the body, which a blind 68° fold would do).
+    expect(ang).toBeGreaterThan((20 * Math.PI) / 180)
+    expect(ang).toBeLessThan((50 * Math.PI) / 180)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Built-in motion-capture playback + clavicle anti-slouch compensation
+// ---------------------------------------------------------------------------
+
+describe('mocap playback', () => {
+  const DEG = Math.PI / 180
+
+  function mocapClip(name = 'mixamorig:Walk'): THREE.AnimationClip {
+    const q0 = new THREE.Quaternion()
+    const q1 = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), 60 * DEG)
+    const track = new THREE.QuaternionKeyframeTrack(
+      'UpperArm.L.quaternion',
+      [0, 1],
+      [...q0.toArray(), ...q1.toArray()]
+    )
+    return new THREE.AnimationClip(name, 1, [track])
+  }
+
+  it('a walk/run gait with an AnimationClip samples the mocap instead of the procedural pose', () => {
+    const rig = makeRig(MESH2MOTION)
+    const driver = attachHumanoidRigDriver(rig.group, undefined, [mocapClip()])
+    expect(driver).not.toBeNull()
+    driver!.animate({ ...STAND, gait: 'walk', time: 0.5 })
+    const q = rig.bones['upperArmL']!.quaternion.clone()
+    // Mocap at t=0.5 is a ~30° X rotation — far from both bind and stand.
+    driver!.animate(STAND)
+    const bind = rig.bones['upperArmL']!.quaternion.clone()
+    expect(q.angleTo(bind)).toBeGreaterThan(0.35)
+    // Standing (no locomotion gait) does NOT trigger the mixer.
+    expect(rig.bones['upperArmL']!.quaternion.angleTo(bind)).toBeLessThan(1e-6)
+  })
+
+  it('on an A-Pose model the clavicles lift +14° and upper arms counter -12°', () => {
+    const rig = makeRig(MESH2MOTION)
+    rig.bones['foreArmL']!.position.set(-0.21, -0.21, 0)
+    rig.bones['foreArmR']!.position.set(0.21, -0.21, 0)
+    const clavL = new THREE.Bone()
+    clavL.name = 'Shoulder.L'
+    const clavR = new THREE.Bone()
+    clavR.name = 'Shoulder.R'
+    rig.bones['chest']!.add(clavL)
+    rig.bones['chest']!.add(clavR)
+    rig.group.updateMatrixWorld(true)
+    const driver = attachHumanoidRigDriver(rig.group, undefined, [mocapClip('IdleWalk')])
+    expect(driver).not.toBeNull()
+    const clavBind = clavL.quaternion.clone()
+    driver!.animate({ ...STAND, gait: 'walk', time: 0 })
+    rig.group.updateMatrixWorld(true)
+    // Clavicle actively compensated away from its bind pose…
+    expect(clavL.quaternion.angleTo(clavBind)).toBeGreaterThan(0.15)
+    // …and the compensation actually shifts the upper arm on top of the mocap.
+    const withComp = rig.bones['upperArmL']!.quaternion.clone()
+    const bare = makeRig(MESH2MOTION)
+    const bareDriver = attachHumanoidRigDriver(bare.group, undefined, [mocapClip('IdleWalk')])
+    bareDriver!.animate({ ...STAND, gait: 'walk', time: 0 })
+    expect(withComp.angleTo(bare.bones['upperArmL']!.quaternion)).toBeGreaterThan(0.05)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Material handling
+// ---------------------------------------------------------------------------
+
+describe('material handling', () => {
+  it('default mode replaces materials with smooth sculpture clay', () => {
+    const rig = makeRig(MESH2MOTION)
+    attachHumanoidRigDriver(rig.group)
+    let found = 0
+    rig.group.traverse((obj) => {
+      const mesh = obj as THREE.Mesh
+      if (!(mesh.isMesh ?? false)) return
+      const m = mesh.material as THREE.MeshStandardMaterial
+      found++
+      expect(m.flatShading).toBe(false)
+      expect(m.roughness).toBeCloseTo(0.78)
+      expect(m.metalness).toBeCloseTo(0.02)
+    })
+    expect(found).toBeGreaterThan(0)
+  })
+
+  it('keepMaterial keeps the original PBR map and clamps metalness/roughness', () => {
+    const rig = makeRig(MESH2MOTION)
+    const source = new THREE.MeshStandardMaterial({
+      color: 0x224466,
+      metalness: 0.95,
+      roughness: 0.1
+    })
+    const map = new THREE.Texture()
+    source.map = map
+    rig.group.traverse((obj) => {
+      const mesh = obj as THREE.Mesh
+      if (mesh.isMesh) mesh.material = source
+    })
+    attachHumanoidRigDriver(rig.group, { keepMaterial: true })
+    rig.group.traverse((obj) => {
+      const mesh = obj as THREE.Mesh
+      if (!(mesh.isMesh ?? false)) return
+      const m = mesh.material as THREE.MeshStandardMaterial
+      // Original PBR maps preserved (same instance, same texture).
+      expect(m).toBe(source)
+      expect(m.map).toBe(map)
+      // Shiny metal clamped so skin/fabric stay bright without an env map.
+      expect(m.metalness).toBeLessThanOrEqual(0.15)
+      expect(m.roughness).toBeGreaterThanOrEqual(0.45)
+    })
   })
 })
 

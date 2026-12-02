@@ -492,7 +492,7 @@ export class SceneManager {
       if (!folder || !path) throw Error('Missing project folder or GLB source')
       const bytes = await window.blockout.readProjectFile(folder, path)
       if (this.disposed || this.visuals.get(visual.entity.id) !== visual) return
-      const {scene} = await new GLTFLoader().parseAsync(bytes, '')
+      const { scene, animations } = await new GLTFLoader().parseAsync(bytes, '')
       if (this.disposed || this.visuals.get(visual.entity.id) !== visual) {
         this.disposeMeshes(scene)
         return
@@ -510,9 +510,11 @@ export class SceneManager {
       })
       // Universal humanoid rig driver: maps Mixamo/Mesh2Motion/MakeHuman/Rigify
       // skeletons onto the standard 14 logical bones and drives them with the
-      // same gait semantics as the built-in person. Non-humanoid props get
-      // null (zero impact) — and optionally a soft clay tint.
-      visual.rigDriver = attachHumanoidRigDriver(scene, visual.entity.params)
+      // same gait semantics as the built-in person. The GLB's own embedded
+      // AnimationClips (e.g. Mixamo mocap walks) are handed in for playback.
+      // Non-humanoid props get null (zero impact) — and optionally a soft
+      // clay tint.
+      visual.rigDriver = attachHumanoidRigDriver(scene, visual.entity.params, animations)
       if (!visual.rigDriver && !/^(true|1)$/i.test(String(visual.entity.params?.keepMaterial ?? ''))) {
         applyStaticClayTint(scene, String(visual.entity.params?.color ?? ''))
       }
