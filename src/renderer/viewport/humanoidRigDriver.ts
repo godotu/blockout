@@ -24,8 +24,17 @@
  * scaling — no per-rig axis probing, no inverted crouches, no
  * backwards-folded knees.
  *
+ * Facing alignment: ecosystems like Mixamo / Mesh2Motion bake the character
+ * front at +Z, but Blockout's convention (builders.ts) is FORWARD IS -Z. A
+ * measured facing=+1 model gets a one-time π yaw on the scene node — bones
+ * keep all their math in the model's own frame, only the root presentation
+ * rotates, so the figure faces exactly where the built-in person.* faces
+ * (nose, chest and leg swing all toward -Z; walking never moonwalks).
+ *
  * Extras layered on top of the raw rig:
  *   - Clean matte clay material (params.keepMaterial keeps the source).
+ *     Source normalMaps survive the clay pass (shared clay variants), so
+ *     high-poly cloth folds / facial sculpts keep their relief.
  *   - Muted Morandi/plaster tint from a #rrggbb params.color.
  *   - Body-type / numeric build: ONE gentle X/Z widening on the trunk root
  *     (clamped [0.84, 1.24]) which the whole torso skin inherits; direct
@@ -33,7 +42,9 @@
  *     scale so the head stays a perfect sphere and arm LENGTH is untouched.
  *   - Optional heightMeters normalization (rescale + sole at y=0).
  *   - Sculptural hair attachments (hairAttachments.ts), de-scaled by the
- *     head bone's WORLD scale so they stay visible on cm-scaled rigs.
+ *     head bone's WORLD scale so they stay visible on cm-scaled rigs — and
+ *     skipped entirely on high-poly (>5000 tri) humans that carry their own
+ *     sculpted hair, unless params.forceHair insists.
  *
  * Every frame: restore the captured bind pose, apply the gait pose +
  * overrides, then clamp the whole model so the lowest mapped BONE (not the
@@ -294,6 +305,12 @@ export function attachHumanoidRigDriver(
   const RIGHT = new THREE.Vector3(-facing, 0, 0) // character's right, model space
   const FWD = new THREE.Vector3(0, 0, facing) // character's front, model space
   const UP = new THREE.Vector3(0, 1, 0)
+  // Blockout convention (builders.ts): FORWARD IS -Z. A model measured with
+  // its native front at +Z (Mixamo / Mesh2Motion default) gets a one-time π
+  // yaw on the scene node — all bone/conjugation math stays in the model's
+  // own frame (RIGHT/FWD/UP above), only the root presentation rotates, so
+  // the figure faces exactly where the built-in person.* faces (-Z).
+  const alignYaw = facing > 0 ? Math.PI : 0
 
   // Arm-posture classification, measured straight from the bind pose: the
   // angle between the upperArm→foreArm vector and the model DOWN axis
@@ -416,6 +433,27 @@ export function attachHumanoidRigDriver(
     metalness: 0.02,
     flatShading: false
   })
+  // Sculpted-detail clay: a source material carrying a normalMap (high-poly
+  // cloth folds / facial detail baked into the map) gets a clay variant that
+  // RETAINS the map + strength — plain matte clay alone would harden the
+  // sculpt. Variants are shared per source normalMap texture; meshes without
+  // a normalMap keep sharing the single `clay` instance.
+  const clayNormalMats: THREE.MeshStandardMaterial[] = []
+  const clayVariants = new Map<THREE.Texture, THREE.MeshStandardMaterial>()
+  const clayFor = (src: THREE.Material | undefined): THREE.MeshStandardMaterial => {
+    const sm = src as THREE.MeshStandardMaterial
+    const nrm = sm ? sm.normalMap : null
+    if (!nrm) return clay
+    let m = clayVariants.get(nrm)
+    if (!m) {
+      m = clay.clone()
+      m.normalMap = nrm
+      if (sm.normalScale) m.normalScale = sm.normalScale.clone()
+      clayVariants.set(nrm, m)
+      clayNormalMats.push(m)
+    }
+    return m
+  }
   const clampPbr = (m: THREE.Material): THREE.Material => {
     const sm = m as THREE.MeshStandardMaterial
     if (sm.isMeshStandardMaterial) {
@@ -432,7 +470,11 @@ export function attachHumanoidRigDriver(
       const mesh = obj as THREE.Mesh
       if (!(mesh.isMesh ?? false)) return
       meshes.push(mesh as THREE.SkinnedMesh)
-      mesh.material = clay
+      // Array materials key off the FIRST entry, mirroring keepMaterial.
+      const src = Array.isArray(mesh.material)
+        ? (mesh.material as THREE.Material[])[0]
+        : (mesh.material as THREE.Material | undefined)
+      mesh.material = clayFor(src)
     })
   } else {
     const wantsTint = typeof params?.color === 'string' && HEX_RE.test(params.color.trim())
@@ -501,27 +543,53 @@ export function attachHumanoidRigDriver(
   }
   applyBuild()
 
+  // Triangle budget across the whole model: a high-poly photoreal human
+  // (>5000 tris) arrives with its own sculpted hair and face — capping it
+  // with the low-poly clay wig is a disfiguring downgrade (a giant
+  // "pot-lid bowl cut" over a 30k-tri Meshy face). Skip the wig unless the
+  // caller insists with forceHair; low-poly rigs (test skeletons, bald base
+  // meshes ≤5000 tris) keep it.
+  let totalTriangles = 0
+  scene.traverse((obj) => {
+    const mesh = obj as THREE.Mesh
+    if (!(mesh.isMesh ?? false) || !mesh.geometry) return
+    const geo = mesh.geometry as THREE.BufferGeometry
+    const verts = geo.index ? geo.index.count : (geo.attributes.position?.count ?? 0)
+    totalTriangles += Math.max(0, Math.floor(verts / 3))
+  })
+  const wigAllowed = totalTriangles <= 5000 || params?.forceHair === true
+
   // Hair: attach to the head bone, sized from the bind skeleton's real
-  // head radius (head ≈ 6.8% of standing height), then DE-SCALED by the
-  // head bone's current WORLD scale — on a cm-scaled rig (internal 0.01
-  // bone scale) an unscaled hair group would shrink to 1mm and vanish.
+  // head radius (head ≈ 6.8% of the FINAL standing height — baseHeight ×
+  // heightScale, so a heightMeters-normalized model gets a proportionate
+  // wig, not a pea on a giant), then DE-SCALED by the head bone's current
+  // WORLD scale — on a cm-scaled rig (internal 0.01 bone scale) an
+  // unscaled hair group would shrink to 1mm and vanish.
   const hair = typeof params?.hair === 'string' ? params.hair : undefined
-  if (hair && hair !== 'keep') {
+  if (hair && hair !== 'keep' && wigAllowed) {
     const head = map.head
     if (head) {
       head.updateWorldMatrix(true, false)
       const ws = head.getWorldScale(new THREE.Vector3())
-      const headRadius = Math.max(0.02, baseHeight * 0.068)
+      const effectiveHeight = baseHeight * heightScale
+      const headRadius = Math.max(0.02, effectiveHeight * 0.068)
       const attachment = buildHairAttachment(hair, headRadius)
       if (attachment) {
         attachment.scale.set(1 / Math.max(ws.x, 1e-6), 1 / Math.max(ws.y, 1e-6), 1 / Math.max(ws.z, 1e-6))
         // Sit the hair on the head CROWN: the head bone origin sits at the
         // base of the skull/neck, so lift headRadius*1.25 along the model
-        // world +Y (transformed into the head bone's local frame) — the
-        // hair then caps the skull without covering the face or chin.
+        // world +Y — inverse-rotated into the head bone's local frame AND
+        // divided back down by the bone's world scale (a world-meters
+        // offset pasted into a cm-scaled local frame would otherwise miss
+        // by the scale factor). The hair then caps the skull without
+        // covering the face or chin.
         const hq = head.getWorldQuaternion(new THREE.Quaternion())
         const upLocal = new THREE.Vector3(0, headRadius * 1.25, 0).applyQuaternion(hq.invert())
-        attachment.position.copy(upLocal)
+        attachment.position.set(
+          upLocal.x / Math.max(ws.x, 1e-6),
+          upLocal.y / Math.max(ws.y, 1e-6),
+          upLocal.z / Math.max(ws.z, 1e-6)
+        )
         // bald / grey styles read as elderly silver grey, softly tinted.
         if (hair === 'bald' || hair === 'grey') {
           const silver = new THREE.Color(0xaeb0b5)
@@ -782,8 +850,17 @@ export function attachHumanoidRigDriver(
     pending.clear()
 
     // 5. Whole-body root pitch (lie / fall) — on the MODEL ROOT node, not
-    //    just the hips, so the entire figure pivots as a rigid body.
-    scene.quaternion.setFromAxisAngle(RIGHT, bodyPitch)
+    //    just the hips, so the entire figure pivots as a rigid body. The
+    //    pitch is a MODEL-SPACE rotation about RIGHT; a native +Z model
+    //    additionally carries the alignment yaw (composed OUTSIDE the pitch,
+    //    in the parent frame) so a supine `lie` stays flat on the back with
+    //    the head/foot axis flipped onto the aligned -Z front.
+    const pitchQ = new THREE.Quaternion().setFromAxisAngle(RIGHT, bodyPitch)
+    if (alignYaw !== 0) {
+      scene.quaternion.setFromAxisAngle(UP, alignYaw).multiply(pitchQ)
+    } else {
+      scene.quaternion.copy(pitchQ)
+    }
 
     // 6. Ground clamp: lowest mapped BONE Y, measured in the SCENE PARENT's
     //    local frame (Box3.setFromObject on a SkinnedMesh only sees unscaled
@@ -815,6 +892,7 @@ export function attachHumanoidRigDriver(
     const target = mutedClay(color)
     if (params?.keepMaterial !== true) {
       clay.color.copy(target)
+      for (const m of clayNormalMats) m.color.copy(target)
     } else {
       for (const mesh of meshes) {
         const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]

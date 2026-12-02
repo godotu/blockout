@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest'
 import * as THREE from 'three'
 import { attachHumanoidRigDriver, mapHumanoidBones } from '../humanoidRigDriver'
 import { buildHairAttachment, RIG_HAIR_STYLES } from '../hairAttachments'
-import type { AnimInput } from '../builders'
+import { buildAsset, type AnimInput } from '../builders'
 import type { GaitId } from '@engine/types'
 
 // ---------------------------------------------------------------------------
@@ -31,8 +31,14 @@ const LAYOUT: [string, string | null, [number, number, number]][] = [
   ['footR', 'shinR', [0, -0.44, 0]]
 ]
 
-function makeRig(boneNames: Record<string, string>): { group: THREE.Group; bones: Record<string, THREE.Bone> } {
+function makeRig(
+  boneNames: Record<string, string>,
+  opts?: { plusZ?: boolean }
+): { group: THREE.Group; bones: Record<string, THREE.Bone> } {
   const group = new THREE.Group()
+  // A native +Z-facing rig (Mixamo / Mesh2Motion / glTF default) is the
+  // mirror image of a Blockout -Z rig: the character's LEFT arm sits on +X.
+  const sx = opts?.plusZ ? -1 : 1
   // Build the FULL standard layout so parent bones always exist; only the
   // requested logical bones carry source names (partial rigs stay partial).
   const bones: Record<string, THREE.Bone> = {}
@@ -45,7 +51,7 @@ function makeRig(boneNames: Record<string, string>): { group: THREE.Group; bones
       bone.name = named
       bones[logicalName] = bone
     }
-    bone.position.set(...entry[2])
+    bone.position.set(entry[2][0] * sx, entry[2][1], entry[2][2])
     byLogical[logicalName] = bone
   }
   for (const [logicalName, parent] of LAYOUT) {
@@ -131,6 +137,13 @@ const STAND = { gait: 'stand' as GaitId, phase: 0, speed: 0, distance: 0, time: 
 function headWorldY(group: THREE.Group, bones: Record<string, THREE.Bone>): number {
   group.updateMatrixWorld(true)
   return new THREE.Vector3().setFromMatrixPosition(bones['head']!.matrixWorld).y
+}
+
+/** Position of `obj` expressed in `root`'s own local frame. */
+function rootFramePos(root: THREE.Object3D, obj: THREE.Object3D): THREE.Vector3 {
+  root.updateMatrixWorld(true)
+  const inv = root.matrixWorld.clone().invert()
+  return new THREE.Vector3().setFromMatrixPosition(obj.matrixWorld).applyMatrix4(inv)
 }
 
 // ---------------------------------------------------------------------------
@@ -801,5 +814,258 @@ describe('bone-only rig NaN guard', () => {
     // With the empty bind box falling back to soleOffset 0, the lowest bone
     // still plants exactly on the floor.
     expect(minY).toBeGreaterThanOrEqual(-1e-6)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Facing alignment — imported native +Z models must be yawed onto the
+// Blockout -Z forward convention (builders.ts: "FORWARD IS -Z")
+//
+// Mixamo / Mesh2Motion GLBs bake the character front at +Z (`facing === +1`).
+// Mounted raw, the figure moonwalks away from camera and faces the wrong way;
+// the driver yaws the scene node by π so nose, chest and leg swing all point
+// at -Z exactly like the built-in person.* rigs.
+// ---------------------------------------------------------------------------
+
+describe('facing alignment onto the Blockout -Z convention', () => {
+  const UP = new THREE.Vector3(0, 1, 0)
+
+  /**
+   * The character's own forward axis, measured in the visual root's frame:
+   * right-arm → left-arm is the character LEFT, and LEFT × WORLD-UP is the
+   * character FRONT (identical to the `FWD = (0, 0, facing)` the driver uses
+   * in model space, but expressed after the alignment yaw).
+   */
+  function frontInRoot(root: THREE.Object3D, bones: Record<string, THREE.Bone>): THREE.Vector3 {
+    const left = rootFramePos(root, bones['upperArmL']!)
+      .sub(rootFramePos(root, bones['upperArmR']!))
+      .normalize()
+    return left.cross(UP).normalize()
+  }
+
+  function mount(plusZ: boolean): {
+    root: THREE.Group
+    names: Record<string, THREE.Bone>
+    animate: (input: AnimInput) => void
+  } {
+    const root = new THREE.Group() // the entity's visual root
+    const rig = makeRig(MESH2MOTION, { plusZ })
+    root.add(rig.group)
+    const driver = attachHumanoidRigDriver(rig.group)
+    expect(driver).not.toBeNull()
+    return { root, names: rig.bones, animate: (input) => driver!.animate(input) }
+  }
+
+  it('a native +Z rig gets the one-time π yaw; a -Z rig is left untouched', () => {
+    const plus = mount(true)
+    plus.animate(STAND)
+    // The scene node carries the alignment yaw (π), nothing else while upright.
+    expect(plus.root.children[0]!.quaternion.angleTo(new THREE.Quaternion())).toBeCloseTo(Math.PI, 5)
+
+    const back = mount(false)
+    back.animate(STAND)
+    expect(back.root.children[0]!.quaternion.angleTo(new THREE.Quaternion())).toBeLessThan(1e-6)
+  })
+
+  it('the mounted +Z model faces -Z, in the same direction as built-in person.man', () => {
+    // Built-in reference: the nose prism sits on the head's -Z face.
+    const man = buildAsset('person.man')
+    man.group.updateMatrixWorld(true)
+    const manFront = rootFramePos(man.group, man.group.getObjectByName('pNoseBridge')!)
+      .sub(rootFramePos(man.group, man.group.getObjectByName('pHead')!))
+      .normalize()
+    expect(manFront.z).toBeLessThan(-0.5)
+
+    for (const plusZ of [true, false]) {
+      const rig = mount(plusZ)
+      rig.animate(STAND)
+      const front = frontInRoot(rig.root, rig.names)
+      // Forward points at -Z in the visual root frame…
+      expect(front.z).toBeLessThan(-0.9)
+      // …and exactly where the built-in person.man points.
+      expect(front.dot(manFront)).toBeGreaterThan(0.9)
+    }
+  })
+
+  it('a +Z rig walks forward, not backwards (foot swing matches the -Z rig)', () => {
+    const stride = (plusZ: boolean): number => {
+      const rig = mount(plusZ)
+      rig.animate({ gait: 'walk', phase: 0.25, speed: 1.4, distance: 0.35, time: 0.25 })
+      const footL = rootFramePos(rig.root, rig.names['footL']!)
+      const footR = rootFramePos(rig.root, rig.names['footR']!)
+      // Positive = the left foot is BEHIND the right one (front is -Z).
+      return footL.z - footR.z
+    }
+    const back = stride(false)
+    const plus = stride(true)
+    // Same stride direction and magnitude: the aligned figure never moonwalks.
+    expect(Math.abs(back)).toBeGreaterThan(0.05)
+    expect(Math.sign(plus)).toBe(Math.sign(back))
+    expect(Math.abs(plus - back)).toBeLessThan(0.05)
+  })
+
+  it('lying down stays flat on the back for both facings (yaw composed outside the pitch)', () => {
+    for (const plusZ of [true, false]) {
+      const rig = mount(plusZ)
+      rig.animate(STAND)
+      const standHeadY = rootFramePos(rig.root, rig.names['head']!).y
+      rig.animate({ gait: 'lie', phase: 0, speed: 0, distance: 0, time: 0 })
+      const head = rootFramePos(rig.root, rig.names['head']!)
+      const hips = rootFramePos(rig.root, rig.names['hips']!)
+      const spine = head.clone().sub(hips).normalize()
+      // Head drops to the floor and the spine goes horizontal (supine, flat)…
+      expect(head.y).toBeLessThan(standHeadY - 0.5)
+      expect(Math.abs(spine.y)).toBeLessThan(0.25)
+      // …without the alignment yaw rolling the body onto one shoulder.
+      expect(Math.abs(head.x - hips.x)).toBeLessThan(0.15)
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Wig budget — a high-poly photoreal human carries its own sculpted hair
+// ---------------------------------------------------------------------------
+
+/** Add a ~20k-triangle skin shell to the rig, like a Meshy/scan human. */
+function addHighPolySkin(group: THREE.Group): void {
+  const geo = new THREE.SphereGeometry(0.22, 160, 63) // 160*63*2 = 20160 tris
+  expect((geo.index ? geo.index.count : geo.attributes.position!.count) / 3).toBeGreaterThan(5000)
+  group.add(new THREE.Mesh(geo, new THREE.MeshStandardMaterial()))
+}
+
+describe('hair attachments on high-poly models', () => {
+  const rigHairOf = (rig: { group: THREE.Group; bones: Record<string, THREE.Bone> }): THREE.Object3D[] =>
+    rig.bones['head']!.children.filter((c) => c.userData.rigHair)
+
+  it('skips the low-poly clay wig on a > 5000-triangle human (its own hair wins)', () => {
+    const rig = makeRig(MESH2MOTION)
+    addHighPolySkin(rig.group)
+    attachHumanoidRigDriver(rig.group, { hair: 'grey' })
+    // No disfiguring low-poly helmet on a photoreal face.
+    expect(rigHairOf(rig).length).toBe(0)
+  })
+
+  it('params.forceHair overrides the budget and attaches the wig anyway', () => {
+    const rig = makeRig(MESH2MOTION)
+    addHighPolySkin(rig.group)
+    attachHumanoidRigDriver(rig.group, { hair: 'grey', forceHair: true })
+    const attached = rigHairOf(rig)
+    expect(attached.length).toBe(1)
+    expect(attached[0]!.userData.rigHair).toBe('grey')
+  })
+
+  it('every catalogued style still attaches on a low-poly (<= 5000 tri) rig', () => {
+    for (const style of RIG_HAIR_STYLES) {
+      const rig = makeRig(MESH2MOTION)
+      attachHumanoidRigDriver(rig.group, { hair: style })
+      const attached = rigHairOf(rig)
+      if (style === 'keep') expect(attached.length).toBe(0)
+      else {
+        expect(attached.length).toBe(1)
+        expect(attached[0]!.userData.rigHair).toBe(style)
+      }
+    }
+  })
+
+  it('sizes the wig from the height-normalized head, not the raw cm-scaled one', () => {
+    // A tiny (cm-authored, 100x-too-small) rig normalized to 1.8 m must get a
+    // head-proportioned wig (≈ 12 cm radius), not a pea-sized one.
+    const small = makeRig(MESH2MOTION)
+    small.group.scale.setScalar(0.01)
+    small.group.updateMatrixWorld(true)
+    const driver = attachHumanoidRigDriver(small.group, { hair: 'bun', heightMeters: 1.8 })
+    expect(driver).not.toBeNull()
+    const hairGroup = small.bones['head']!.children.find((c) => c.userData.rigHair)!
+    const scale = new THREE.Vector3()
+    const pos = new THREE.Vector3()
+    hairGroup.matrix.decompose(pos, new THREE.Quaternion(), scale)
+    // Attachment lives in the head bone's local (cm-ish) frame: the inverse of
+    // the bone's world scale, so the WORLD wig radius stays ≈ headRadius.
+    const worldScale = small.bones['head']!.getWorldScale(new THREE.Vector3())
+    const shellRadius = 0.1 // the bun's base shell is r * 1.1 for r ≈ 0.09
+    const worldRadius = shellRadius * Math.abs(scale.y * worldScale.y)
+    expect(worldRadius).toBeGreaterThan(0.08)
+    expect(worldRadius).toBeLessThan(0.2)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Clay pass — sculpt relief (normalMap) must survive
+// ---------------------------------------------------------------------------
+
+describe('clay material keeps source normalMaps', () => {
+  it('a source normalMap + normalScale survive the clay pass and follow setTint', () => {
+    const rig = makeRig(MESH2MOTION)
+    const nrm = new THREE.Texture()
+    const detailed = new THREE.MeshStandardMaterial({
+      normalMap: nrm,
+      normalScale: new THREE.Vector2(1.4, 1.4),
+      roughness: 0.2,
+      metalness: 0.9,
+      color: 0x884422
+    })
+    rig.group.traverse((obj) => {
+      const mesh = obj as THREE.Mesh
+      if (mesh.isMesh) mesh.material = detailed
+    })
+    const driver = attachHumanoidRigDriver(rig.group, { color: '#c9b8a6' })!
+    const clayMats: THREE.MeshStandardMaterial[] = []
+    rig.group.traverse((obj) => {
+      const mesh = obj as THREE.Mesh
+      if (!(mesh.isMesh ?? false)) return
+      const m = mesh.material as THREE.MeshStandardMaterial
+      clayMats.push(m)
+      // Still matte clay — but with the sculpted relief intact.
+      expect(m.normalMap).toBe(nrm)
+      expect(m.normalScale.x).toBeCloseTo(1.4)
+      expect(m.roughness).toBeCloseTo(0.78)
+      expect(m.metalness).toBeCloseTo(0.02)
+      expect(m.flatShading).toBe(false)
+      // Source baseColor is replaced by the clay tint.
+      expect(m.color.getHex()).not.toBe(0x884422)
+    })
+    expect(clayMats.length).toBeGreaterThan(0)
+    // One shared variant, not a clone per mesh.
+    expect(new Set(clayMats).size).toBe(1)
+
+    // setTint retargets the normalMapped clay too.
+    const before = clayMats[0]!.color.clone()
+    driver.setTint('#2f6d4f')
+    for (const m of clayMats) expect(m.color.getHex()).not.toBe(before.getHex())
+  })
+
+  it('meshes without a normalMap keep sharing the single plain clay instance', () => {
+    const rig = makeRig(MESH2MOTION)
+    const plain = new THREE.MeshStandardMaterial({ color: 0x223344 })
+    const nrm = new THREE.Texture()
+    const detailed = new THREE.MeshStandardMaterial({ normalMap: nrm })
+    const plainGeo = new THREE.BoxGeometry(0.1, 0.1, 0.1)
+    plainGeo.boundingBox = new THREE.Box3(new THREE.Vector3(-0.05, -0.05, -0.05), new THREE.Vector3(0.05, 0.05, 0.05))
+    const extraPlain = new THREE.Mesh(plainGeo, plain)
+    const extraDetailed = new THREE.Mesh(plainGeo, detailed)
+    extraPlain.name = 'extraPlain'
+    extraDetailed.name = 'extraDetailed'
+    rig.group.traverse((obj) => {
+      const mesh = obj as THREE.Mesh
+      if (mesh.isMesh) mesh.material = plain
+    })
+    rig.group.add(extraDetailed)
+    rig.group.add(extraPlain)
+    attachHumanoidRigDriver(rig.group)
+    const matOf = (name: string): THREE.MeshStandardMaterial =>
+      ((rig.group.getObjectByName(name) as THREE.Mesh).material as THREE.MeshStandardMaterial)
+    // The normalMapped mesh gets a real clay variant…
+    expect(matOf('extraDetailed').normalMap).toBe(nrm)
+    expect(matOf('extraDetailed')).not.toBe(matOf('extraPlain'))
+    // …everything else shares ONE plain clay instance.
+    const plainMats: THREE.Material[] = []
+    rig.group.traverse((obj) => {
+      const mesh = obj as THREE.Mesh
+      if (!(mesh.isMesh ?? false)) return
+      const m = mesh.material as THREE.MeshStandardMaterial
+      if (!m.normalMap) plainMats.push(m)
+    })
+    expect(plainMats.length).toBeGreaterThan(1)
+    expect(new Set(plainMats).size).toBe(1)
   })
 })
