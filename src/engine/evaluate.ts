@@ -199,6 +199,28 @@ export interface SpeedWarning {
   gait: GaitId
 }
 
+/**
+ * Effective subject height per pose, as a fraction of standing height.
+ * Mirrors the builder geometry in the renderer (builders.ts): crouching
+ * bends the knees and drops the hips, sitting drops onto the seat height,
+ * lying tips the body prone, and a fall slumps the figure.
+ */
+const POSE_HEIGHT_RATIO: Record<GaitId, number> = {
+  stand: 1.0,
+  walk: 1.0,
+  jog: 1.0,
+  run: 1.0,
+  gesture: 1.0,
+  crouch: 0.7,
+  sit: 0.74,
+  lie: 0.26,
+  fall: 0.38
+}
+
+/** heightMeters clamp (kept in sync with the renderer's personParams.ts). */
+const HEIGHT_METERS_MIN = 0.75
+const HEIGHT_METERS_MAX = 2.3
+
 export class ShotEvaluator {
   readonly scene: Scene
   readonly shot: Shot
@@ -651,10 +673,51 @@ export class ShotEvaluator {
     return out
   }
 
-  /** Subject height helper for auto-framing UIs. */
-  subjectHeight(entityId: string): number {
+  /**
+   * Pose-aware subject height for auto-framing UIs: the subject's height at
+   * `time` — a seated/crouched/prone figure occupies less of the frame than
+   * a standing one, so framing on the standing height aims too high.
+   *
+   * The pose comes from the blocking track (the gait of the mark being
+   * travelled toward / held at, matching evaluate()); an entity without
+   * marks falls back to its authored `params.pose`, then 'stand'.
+   */
+  subjectHeight(entityId: string, time: number): number {
     const e = this.scene.entities.find((x) => x.id === entityId)
     if (!e) return 1.7
+    const standH = this.standingHeight(e)
+    // Poses only reshape built-in humanoids; vehicles/props keep the asset height.
+    if (!this.isBuiltinPerson(e)) return standH
+    return standH * POSE_HEIGHT_RATIO[this.gaitAt(e, time)]
+  }
+
+  private isBuiltinPerson(e: Entity): boolean {
+    return e.assetId.startsWith('person.') && !e.sourceFile
+  }
+
+  /**
+   * Standing height of an entity. Built-in people honor `heightMeters`
+   * ahead of the height multiplier (same priority as the renderer's
+   * personParams.ts); everything else uses the asset-spec height.
+   */
+  private standingHeight(e: Entity): number {
+    if (this.isBuiltinPerson(e)) {
+      const meters = e.params?.heightMeters
+      if (typeof meters === 'number' && Number.isFinite(meters)) {
+        return Math.min(HEIGHT_METERS_MAX, Math.max(HEIGHT_METERS_MIN, meters))
+      }
+    }
     return entityHeight(e.assetId, e.transform.scale, e.params)
+  }
+
+  /** The entity's gait at `time`: track mark gait if tracked, else params.pose. */
+  private gaitAt(e: Entity, time: number): GaitId {
+    const info = this.entityLegs.get(e.id)
+    if (info) {
+      const r = evaluateTrack(info.marks, info.legs, time)
+      return r.leg ? r.leg.to.gait : (r.atMark?.gait ?? 'stand')
+    }
+    const pose = e.params?.pose
+    return typeof pose === 'string' && pose in GAITS ? (pose as GaitId) : 'stand'
   }
 }

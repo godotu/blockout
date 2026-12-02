@@ -68,3 +68,27 @@ and the top-down blocking diagram keep their previous output. Outdoor views,
 awnings, tree shade, single walls and cameras outside the building classify
 to exactly zero. Constants were calibrated on the frozen ShotCrew issue #89
 scene (shots 02/05) plus synthetic open-air negatives and are frozen in code.
+
+## 2026-12-02 — ShotCrew slim-down and pose-aware subject height
+
+The desktop-only packaging surface was removed from this fork: the Electron
+main/preload processes, the FFmpeg bundling and installer scripts, the
+Windows/macOS packaging configuration, the Claude reference-analysis
+staging, the ComfyUI workflow export, the glTF export, and the nine-thousand-line
+keyframed motion library (`src/engine/motions.ts`) with its crowd-sequence
+and choreography generators. The web build keeps the full editor surface it
+actually uses: stage/shoot/deliver modes, blocking marks, camera moves,
+action presets, stage presets, stills/video export packages, and the
+ShotCrew bridge types now live renderer-side in
+`src/renderer/bridge-types.ts`. The `window.__blockout` automation contract
+(`store`, `waitForModels`, `getModelStatus`, `exportStillAtPlayhead`,
+`exportShot`) is unchanged.
+
+`ShotEvaluator.subjectHeight(entityId, time)` is now pose-aware: it resolves
+the entity's gait at `time` (the blocking mark's gait while travelling or
+holding, otherwise the authored `params.pose`, otherwise `'stand'`) and
+scales the standing height by the pose ratio matching the renderer rig
+(crouch 0.70, sit 0.74, lie 0.26, fall 0.38; upright gaits 1.0). Built-in
+people honor `heightMeters` ahead of the height multiplier, matching
+`personParams.ts`. Auto-framing on seated/crouched/prone subjects no longer
+aims above their heads.

@@ -1,6 +1,5 @@
 // ShotCrew local-browser adaptation, 2026. See NOTICE and MODIFICATIONS.md.
-import type { BlockoutAPI } from '../preload/index'
-import type { PlatformInfo } from '../preload/index'
+import type { BlockoutAPI, PlatformInfo } from './bridge-types'
 
 const headers = { 'X-Blockout-Local': '1' }
 async function request(route: string, body?: BodyInit) {
@@ -88,7 +87,6 @@ export async function localBridge() {
         input.click()
       }),
     importAsset: (_, key) => upload('assets', key),
-    importScan: (_, key) => upload('scans', key),
     importReference: (_, key) => upload('refs', key),
     readProjectFile: async (_, path) => (await request('file?path=' + encode(path))).arrayBuffer(),
     showFolder: async (path) => {
@@ -131,11 +129,7 @@ export async function localBridge() {
     presetLoad: (id) => json('presets/load?id=' + encode(id)),
     presetDelete: (id) => json('presets/delete?id=' + encode(id), ''),
     onControlInvoke: () => () => {},
-    controlResult: () => {},
-    analyzeReference: async (key) => {
-      uploads.delete(key)
-      return { ok: false, error: 'Cloud reference analysis is unavailable in the offline workspace.' }
-    }
+    controlResult: () => {}
   }
   return { api, folder }
 }

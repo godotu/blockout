@@ -12,7 +12,6 @@ import { useState } from 'react'
 import { SENSORS, LENS_SET } from '@engine/camera'
 import { GAITS } from '@engine/gaits'
 import { RIGS } from '@engine/rigs'
-import { MOTION_PRESETS, type MotionPreset } from '@engine/motions'
 import { CAMERA_MOVE_PRESETS } from '@engine/camera-moves'
 import { ACTION_PRESETS } from '@engine/action-presets'
 import { ShotEvaluator } from '@engine/evaluate'
@@ -85,8 +84,6 @@ export function Inspector(): JSX.Element {
     body = <MultiEntityInspector scene={scene} entityIds={selection.entityIds} />
   } else if (selection.kind === 'camera') {
     body = <CameraInspector scene={scene} shot={shot} />
-  } else if (selection.kind === 'scan') {
-    body = <ScanInspector scene={scene} scanId={selection.scanId} />
   } else if (selection.kind === 'marks') {
     body = (
       <MultiMarkInspector
@@ -160,9 +157,6 @@ function AnimateTab({ scene, shot }: { scene: Scene; shot: Shot }): JSX.Element 
             Presets drop editable marks at the playhead — apply, press ▶, then tweak any mark.
           </p>
         </div>
-        {entity.assetId.startsWith('person.') && (
-          <MotionPresetsSection scene={scene} shot={shot} entity={entity} />
-        )}
         <ActionPresetsSection scene={scene} shot={shot} entity={entity} />
       </div>
     )
@@ -189,16 +183,9 @@ function AnimateTab({ scene, shot }: { scene: Scene; shot: Shot }): JSX.Element 
 
 /** Restyle a whole selected group in one click. */
 function GroupAnimateSection({ entityIds }: { entityIds: string[] }): JSX.Element {
-  const scene = useStore((s) => s.scene())
-  const applyMotionToEntities = useStore((s) => s.applyMotionToEntities)
   const applyActionToEntities = useStore((s) => s.applyActionToEntities)
-  const [motionId, setMotionId] = useState(MOTION_PRESETS[0]!.id)
   const [actionId, setActionId] = useState(ACTION_PRESETS[0]!.id)
 
-  const people = entityIds.filter((id) =>
-    scene?.entities.find((e) => e.id === id)?.assetId.startsWith('person.')
-  )
-  const motionCats = [...new Set(MOTION_PRESETS.map((p) => p.category))]
   const actionCats = [...new Set(ACTION_PRESETS.map((p) => p.category))]
 
   return (
@@ -210,31 +197,6 @@ function GroupAnimateSection({ entityIds }: { entityIds: string[] }): JSX.Elemen
           starting point. One undo step.
         </p>
       </div>
-      {people.length > 0 && (
-        <div className="panel-section">
-          <div className="panel-title">Everyone performs ({people.length} people)</div>
-          <div className="field">
-            <select value={motionId} onChange={(e) => setMotionId(e.target.value)}>
-              {motionCats.map((cat) => (
-                <optgroup key={cat} label={cat.toUpperCase()}>
-                  {MOTION_PRESETS.filter((p) => p.category === cat).map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
-          </div>
-          <button
-            className="btn primary"
-            style={{ width: '100%' }}
-            onClick={() => applyMotionToEntities(people, motionId)}
-          >
-            Apply to all {people.length}
-          </button>
-        </div>
-      )}
       <div className="panel-section">
         <div className="panel-title">Everyone travels ({entityIds.length})</div>
         <div className="field">
@@ -286,114 +248,6 @@ function findEntity(doc: ProjectDoc, sceneId: string, entityId: string): Entity 
 
 /* =========================== A) Scene =============================== */
 
-/** Scene-level list of imported 3D scans (Gaussian splats). */
-function ScansSection({ scene }: { scene: Scene }): JSX.Element {
-  const setScanVisible = useStore((s) => s.setScanVisible)
-  const removeScan = useStore((s) => s.removeScan)
-  const setSelection = (scanId: string): void => useStore.setState({ selection: { kind: 'scan', scanId } })
-
-  return (
-    <div className="panel-section">
-      <div className="panel-title">3D scans</div>
-      {(scene.scans ?? []).map((scan) => (
-        <div key={scan.id} className="field-row" style={{ alignItems: 'center', gap: 6 }}>
-          <button
-            className="btn"
-            style={{ flex: 1, textAlign: 'left', overflow: 'hidden', textOverflow: 'ellipsis' }}
-            onClick={() => setSelection(scan.id)}
-            title="Select this scan to edit its position, rotation, and scale"
-          >
-            🏙 {scan.name}
-          </button>
-          <button
-            className="btn"
-            onClick={() => setScanVisible(scan.id, !scan.visible)}
-            title={scan.visible ? 'Hide in the editor viewport' : 'Show in the editor viewport'}
-          >
-            {scan.visible ? '👁' : '—'}
-          </button>
-          <button className="btn" onClick={() => removeScan(scan.id)} title="Remove from scene (file stays in the project)">
-            ✕
-          </button>
-        </div>
-      ))}
-      <p style={{ color: 'var(--text-faint)', fontSize: 11, lineHeight: 1.4, margin: '4px 0 0' }}>
-        Editor staging only — scans never render into exports.
-      </p>
-    </div>
-  )
-}
-
-/** Transform editor for a selected 3D scan. */
-function ScanInspector({ scene, scanId }: { scene: Scene; scanId: string }): JSX.Element {
-  const updateScanTransform = useStore((s) => s.updateScanTransform)
-  const scan = scene.scans?.find((s) => s.id === scanId)
-  if (!scan) return <div className="panel-section">Scan not found.</div>
-
-  const num = (v: number): string => String(Math.round(v * 100) / 100)
-
-  return (
-    <div>
-      <div className="panel-section">
-        <div className="panel-title">🏙 {scan.name}</div>
-        <div className="field-row">
-          {(['x', 'y', 'z'] as const).map((axis) => (
-            <div className="field" key={axis} style={{ flex: 1 }}>
-              <label>{axis.toUpperCase()} (m)</label>
-              <input
-                type="number"
-                step={0.5}
-                value={num(scan.position[axis])}
-                onChange={(e) =>
-                  updateScanTransform(scanId, {
-                    position: { ...scan.position, [axis]: Number(e.target.value) || 0 }
-                  })
-                }
-              />
-            </div>
-          ))}
-        </div>
-        <div className="field-row">
-          <div className="field" style={{ flex: 1 }}>
-            <label>Rotation (°)</label>
-            <input
-              type="number"
-              step={5}
-              value={Math.round((scan.rotationY * 180) / Math.PI)}
-              onChange={(e) =>
-                updateScanTransform(scanId, { rotationY: ((Number(e.target.value) || 0) * Math.PI) / 180 })
-              }
-            />
-          </div>
-          <div className="field" style={{ flex: 1 }}>
-            <label>Scale</label>
-            <input
-              type="number"
-              step={0.1}
-              min={0.01}
-              value={num(scan.scale)}
-              onChange={(e) => updateScanTransform(scanId, { scale: Math.max(0.01, Number(e.target.value) || 1) })}
-            />
-          </div>
-        </div>
-        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, margin: '6px 0' }}>
-          <input
-            type="checkbox"
-            checked={scan.flipped === true}
-            onChange={(e) => updateScanTransform(scanId, { flipped: e.target.checked })}
-          />
-          Upside-down scan (flip it)
-        </label>
-        <p style={{ color: 'var(--text-faint)', fontSize: 11, lineHeight: 1.4 }}>
-          Line the scan's floor up with the grid, then stage and block inside it. Many phone/.splat
-          exports load upside-down — tick the flip if the world hangs from the ceiling. Scans are
-          editor staging only and never render into exports.
-        </p>
-      </div>
-    </div>
-  )
-}
-
 function SceneInspector({ scene, shot }: { scene: Scene; shot: Shot }): JSX.Element {
   const mode = useStore((s) => s.mode)
   const mutate = useMutate()
@@ -429,8 +283,6 @@ function SceneInspector({ scene, shot }: { scene: Scene; shot: Shot }): JSX.Elem
           </p>
         )}
       </div>
-
-      {(scene.scans?.length ?? 0) > 0 && <ScansSection scene={scene} />}
 
       <div className="panel-section">
         <div className="panel-title">Lighting</div>
@@ -803,10 +655,6 @@ function EntityInspector({
         </div>
       )}
 
-      {mode === 'shoot' && entity.assetId.startsWith('person.') && (
-        <MotionPresetsSection scene={scene} shot={shot} entity={entity} />
-      )}
-
       {mode === 'shoot' && <ActionPresetsSection scene={scene} shot={shot} entity={entity} />}
 
       <div className="panel-section">
@@ -834,124 +682,6 @@ function EntityInspector({
           Delete entity
         </button>
       </div>
-    </div>
-  )
-}
-
-/* ------------------------- motion presets ------------------------------ */
-
-const MOTION_CATEGORIES: { key: MotionPreset['category']; label: string }[] = [
-  { key: 'fight', label: 'Fight' },
-  { key: 'dance', label: 'Dance' },
-  { key: 'gesture', label: 'Gesture' },
-  { key: 'everyday', label: 'Everyday' },
-  { key: 'sport', label: 'Sport' },
-  { key: 'stunt', label: 'Stunt' }
-]
-
-/**
- * Mixamo-style motion library: applying a preset lays down pose keyframes
- * as marks starting at the playhead — punch, dance, dodge without hand-
- * animating every joint. Marks stay editable afterwards.
- */
-function MotionPresetsSection({
-  scene,
-  shot,
-  entity
-}: {
-  scene: Scene
-  shot: Shot
-  entity: Entity
-}): JSX.Element {
-  const mutate = useMutate()
-  const time = useStore((s) => s.time)
-  const toast = useStore((s) => s.toast)
-  const [category, setCategory] = useState<MotionPreset['category']>('fight')
-
-  const apply = (preset: MotionPreset): void => {
-    // Where the character stands at the playhead — the motion plays from
-    // there. Keyframe `move` offsets (jump height, crawl distance, stair
-    // climb) are applied along the character's heading.
-    const state = new ShotEvaluator(scene, shot).evaluate(time)
-    const es = state.entities.find((e) => e.entityId === entity.id)
-    const pos = es
-      ? { x: es.position.x, y: es.position.y, z: es.position.z }
-      : { ...entity.transform.position }
-    const heading = es?.heading ?? entity.transform.rotationY
-    const fwd = { x: -Math.sin(heading), z: -Math.cos(heading) }
-    let added = 0
-    mutate(`motion: ${preset.name}`, (doc) => {
-      const sc = findScene(doc, scene.id)
-      const sh = findShot(doc, scene.id, shot.id)
-      const take = sc?.blocking.find((b) => b.id === sh?.blockingTakeId)
-      if (!sc || !sh || !take) return
-      let track = take.tracks.find((t) => t.entityId === entity.id)
-      if (!track) {
-        track = { entityId: entity.id, marks: [] }
-        take.tracks.push(track)
-      }
-      for (const kf of preset.keyframes) {
-        const t = time + kf.t
-        if (t > sh.duration + 1e-6) break
-        const forward = kf.move?.forward ?? 0
-        const up = kf.move?.up ?? 0
-        track.marks.push({
-          id: newId('mark'),
-          time: t,
-          hold: 0,
-          easeIn: 0,
-          easeOut: 0,
-          position: {
-            x: pos.x + fwd.x * forward,
-            y: Math.max(0, pos.y + up),
-            z: pos.z + fwd.z * forward
-          },
-          gait: 'stand',
-          joints: { ...kf.joints }
-        })
-        added++
-      }
-    })
-    if (added > 0) {
-      toast(
-        `${preset.name} from ${time.toFixed(1)}s (${added} poses${added < preset.keyframes.length ? ' — extend the shot for the rest' : ''}). Press ▶ to watch.`,
-        'success'
-      )
-    } else {
-      toast('No room before the end of the shot — move the playhead earlier.', 'info')
-    }
-  }
-
-  const items = MOTION_PRESETS.filter((p) => p.category === category)
-  return (
-    <div className="panel-section">
-      <div className="panel-title">Motion presets</div>
-      <div className="seg" style={{ marginBottom: 8 }}>
-        {MOTION_CATEGORIES.map((c) => (
-          <button
-            key={c.key}
-            className={category === c.key ? 'active' : ''}
-            onClick={() => setCategory(c.key)}
-          >
-            {c.label}
-          </button>
-        ))}
-      </div>
-      {items.map((p) => (
-        <div key={p.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
-          <span style={{ flex: 1, fontSize: 12 }}>
-            {p.name}
-            <span style={{ opacity: 0.55 }}> · {p.duration.toFixed(1)}s</span>
-          </span>
-          <button
-            className="btn small"
-            onClick={() => apply(p)}
-            title={`Insert the ${p.name} move at the playhead as editable pose marks`}
-          >
-            Apply
-          </button>
-        </div>
-      ))}
     </div>
   )
 }

@@ -1,10 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { EventEmitter } from 'node:events'
 import { createEntity, createProject, parseProject, serializeProject } from '@engine/schema'
 import { sanitizeName } from '@engine/strings'
 import { resolveConfigDir, resolveConfigPath } from '../../src/shared/config-paths'
-import { ffmpegConcatEntry, normalizeProjectRelativePath } from '../../src/shared/portable-paths'
-import { platformFfmpegCandidates, terminateProcessTree } from '../../src/main/ffmpeg'
+import { normalizeProjectRelativePath } from '../../src/shared/portable-paths'
 
 describe('platform config paths', () => {
   it('preserves the historical macOS location', () => {
@@ -84,40 +82,12 @@ describe('portable project paths', () => {
   })
 })
 
-describe('portable filenames and FFmpeg paths', () => {
+describe('portable filenames', () => {
   it('handles Windows device names, trailing punctuation, and long components', () => {
     expect(sanitizeName('CON')).toBe('_CON')
     expect(sanitizeName('nul.txt')).toBe('_nul.txt')
     expect(sanitizeName('shot. ')).toBe('shot')
     expect(sanitizeName('a'.repeat(300)).length).toBeLessThanOrEqual(120)
     expect(sanitizeName('a'.repeat(300))).toBe(sanitizeName('a'.repeat(300)))
-  })
-
-  it('formats Windows drives, UNC paths, spaces, Unicode, and apostrophes for concat', () => {
-    expect(ffmpegConcatEntry("C:\\OneDrive\\Director's Cut\\追跡.mp4"))
-      .toBe("file 'C:/OneDrive/Director'\\''s Cut/追跡.mp4'")
-    expect(ffmpegConcatEntry('\\\\server\\share\\clip.mp4'))
-      .toBe("file '//server/share/clip.mp4'")
-  })
-
-  it('includes standard Windows FFmpeg candidates before the PATH fallback', () => {
-    const candidates = platformFfmpegCandidates('win32', {
-      ProgramFiles: 'C:\\Program Files',
-      ChocolateyInstall: 'C:\\ProgramData\\chocolatey'
-    })
-    expect(candidates).toContain('C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe')
-    expect(candidates).toContain('C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe')
-  })
-
-  it('does not wait for a future close event when an encoder already exited', async () => {
-    const alreadyExited = Object.assign(new EventEmitter(), {
-      exitCode: 0,
-      signalCode: null,
-      pid: 123,
-      kill: () => {
-        throw new Error('must not kill an exited child')
-      }
-    })
-    await expect(terminateProcessTree(alreadyExited as never)).resolves.toBeUndefined()
   })
 })

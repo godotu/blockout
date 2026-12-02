@@ -1,5 +1,5 @@
 // ShotCrew local-browser adaptation, 2026. See NOTICE and MODIFICATIONS.md.
-import type { BlockoutAPI } from '../preload/index'
+import type { BlockoutAPI } from './bridge-types'
 declare global {
   interface Window {
     blockoutProjectFolder?: string

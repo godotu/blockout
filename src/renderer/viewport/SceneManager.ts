@@ -17,7 +17,6 @@ import { TransformControls } from 'three/examples/jsm/controls/TransformControls
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { Sky } from 'three/examples/jsm/objects/Sky.js'
 import { ViewHelper } from 'three/examples/jsm/helpers/ViewHelper.js'
-import { DropInViewer, SceneFormat } from '@mkkellogg/gaussian-splats-3d'
 import { ShotEvaluator } from '@engine/evaluate'
 import { newId } from '@engine/ids'
 import { GAITS } from '@engine/gaits'
@@ -154,16 +153,6 @@ export class SceneManager {
   private unsubscribers: (() => void)[] = []
   /** True while an export owns the scene — the live loop stands down. */
   suspendLive = false
-
-  /** Imported 3D scans (Gaussian splats). Editor staging only: hidden from
-   *  every export pass — worker-based splat sorting cannot guarantee the
-   *  byte-deterministic renders the export contract requires, and splats
-   *  have no meaning in the depth/normal passes. */
-  private scansGroup = new THREE.Group()
-  private scanVisuals = new Map<
-    string,
-    { file: string; holder: THREE.Group; viewer: DropInViewer | null; loading: boolean }
-  >()
 
   /** Set by Viewport for overlay layout (letterbox rect in CSS px). */
   onViewRect?: (rect: { x: number; y: number; w: number; h: number } | null) => void
@@ -343,7 +332,6 @@ export class SceneManager {
   dispose(): void {
     this.disposed = true
     this.shotLifetime.abort()
-    for (const id of [...this.scanVisuals.keys()]) this.removeScanVisual(id)
     cancelAnimationFrame(this.raf)
     this.unsubscribers.forEach((u) => u())
     this.canvas.removeEventListener('pointerdown', this.onPointerDown)
@@ -419,132 +407,8 @@ export class SceneManager {
 
     this.rebuildOverlay()
     this.applyEnvironment()
-    this.syncScans()
     this.applyTime(s.time)
     this.syncSelection()
-  }
-
-  /* ------------------------- 3D scans (splats) -------------------------- */
-
-  /** Diff the scene's ScanRefs against loaded splat viewers. */
-  private syncScans(): void {
-    if (!this.scansGroup.parent) this.scene.add(this.scansGroup)
-    const s = this.currentState()
-    const wanted = new Map((this.docScene?.scans ?? []).map((r) => [r.id, r]))
-
-    for (const [id, visual] of this.scanVisuals) {
-      const ref = wanted.get(id)
-      if (!ref || ref.file !== visual.file) {
-        this.removeScanVisual(id)
-      }
-    }
-    for (const ref of wanted.values()) {
-      const existing = this.scanVisuals.get(ref.id)
-      if (!existing) {
-        const holder = new THREE.Group()
-        holder.name = '__scan'
-        this.scansGroup.add(holder)
-        const visual = { file: ref.file, holder, viewer: null, loading: true }
-        this.scanVisuals.set(ref.id, visual)
-        void this.loadScan(ref.id, ref.file, s.projectFolder)
-      }
-      this.applyScanTransform(ref.id)
-    }
-  }
-
-  private applyScanTransform(scanId: string): void {
-    const ref = this.docScene?.scans?.find((r) => r.id === scanId)
-    const visual = this.scanVisuals.get(scanId)
-    if (!ref || !visual) return
-    visual.holder.position.set(ref.position.x, ref.position.y, ref.position.z)
-    // Pitch-π rights upside-down (Y-down) scans; yaw still applies on top.
-    visual.holder.rotation.set(ref.flipped ? Math.PI : 0, ref.rotationY, 0)
-    visual.holder.scale.setScalar(ref.scale)
-    visual.holder.visible = ref.visible
-  }
-
-  private removeScanVisual(scanId: string): void {
-    const visual = this.scanVisuals.get(scanId)
-    if (!visual) return
-    this.scanVisuals.delete(scanId)
-    this.scansGroup.remove(visual.holder)
-    if (visual.viewer) {
-      visual.holder.remove(visual.viewer)
-      // dispose() tears down workers + GPU buffers; failures are non-fatal.
-      Promise.resolve(visual.viewer.dispose()).catch(() => undefined)
-    }
-  }
-
-  /** Async splat load with stale-guard: the scene may change mid-flight. */
-  private async loadScan(scanId: string, file: string, projectFolder: string | null): Promise<void> {
-    const toast = this.currentState().toast
-    const fail = (message: string): void => {
-      const visual = this.scanVisuals.get(scanId)
-      if (visual) visual.loading = false
-      toast(message, 'error')
-    }
-    if (!projectFolder) return fail('Scan load failed: no open project folder.')
-
-    const ext = file.toLowerCase().split('.').pop() ?? ''
-    const format = { ply: SceneFormat.Ply, splat: SceneFormat.Splat, ksplat: SceneFormat.KSplat, spz: SceneFormat.Spz }[
-      ext
-    ]
-    if (format === undefined) return fail(`Scan format ".${ext}" is not supported (.ply/.splat/.ksplat/.spz).`)
-
-    let url: string
-    try {
-      const buffer = await window.blockout.readProjectFile(projectFolder, file)
-      url = URL.createObjectURL(new Blob([buffer]))
-    } catch (e) {
-      return fail(`Scan load failed: ${(e as Error).message}`)
-    }
-
-    const stale = (): boolean => {
-      const visual = this.scanVisuals.get(scanId)
-      return this.disposed || !visual || visual.file !== file
-    }
-    if (stale()) return URL.revokeObjectURL(url)
-
-    const viewer = new DropInViewer({
-      // No SharedArrayBuffer requirements, no GPU sort: maximum portability
-      // inside Electron's renderer at grey-box-previs scene sizes.
-      sharedMemoryForWorkers: false,
-      gpuAcceleratedSort: false,
-      freeIntermediateSplatData: true
-    })
-    // The lib's loader can reject outside its returned promise (internal
-    // fetch in a detached chain) — belt-and-braces: try/catch the call AND
-    // run a timeout failsafe so `loading` can never wedge on silently.
-    let settled = false
-    const succeed = (): void => {
-      if (settled) return
-      settled = true
-      URL.revokeObjectURL(url)
-      if (stale()) {
-        Promise.resolve(viewer.dispose()).catch(() => undefined)
-        return
-      }
-      const visual = this.scanVisuals.get(scanId)!
-      visual.viewer = viewer
-      visual.loading = false
-      visual.holder.add(viewer)
-      this.applyScanTransform(scanId)
-    }
-    const reject = (e: unknown): void => {
-      if (settled) return
-      settled = true
-      URL.revokeObjectURL(url)
-      Promise.resolve(viewer.dispose()).catch(() => undefined)
-      fail(`Scan load failed: ${e instanceof Error ? e.message : 'unreadable splat file'}`)
-    }
-    try {
-      viewer.addSplatScene(url, { format, showLoadingUI: false, splatAlphaRemovalThreshold: 5 }).then(succeed, reject)
-    } catch (e) {
-      return reject(e)
-    }
-    window.setTimeout(() => {
-      if (!settled) reject(new Error('timed out after 90s'))
-    }, 90_000)
   }
 
   /** Remove a visual and free its GPU resources (long sessions must not leak). */
@@ -985,34 +849,6 @@ export class SceneManager {
         const y = this.surfaceHeightAt(point)
         s.addEntity(s.placingAssetId, { x: point.x, y, z: point.z })
         if (!e.altKey) s.setPlacingAsset(null)
-      }
-      return
-    }
-
-    // 1b) Sequence placement: the crowd stages exactly where you click,
-    // facing the camera.
-    if (s.placingSequence) {
-      const point = this.groundHit()
-      if (point) {
-        const toCam = this.freeCam.position.clone().sub(point)
-        const heading = headingOf({ x: toCam.x, y: 0, z: toCam.z })
-        const seq = s.placingSequence
-        s.setPlacingSequence(null)
-        s.spawnSequence({ ...seq, origin: { x: point.x, z: point.z, heading } })
-      }
-      return
-    }
-
-    // 1c) Choreography placement: the routine stages where you click, facing
-    // the camera.
-    if (s.placingChoreography) {
-      const point = this.groundHit()
-      if (point) {
-        const toCam = this.freeCam.position.clone().sub(point)
-        const heading = headingOf({ x: toCam.x, y: 0, z: toCam.z })
-        const spec = s.placingChoreography
-        s.setPlacingChoreography(null)
-        s.spawnChoreography(spec, { x: point.x, z: point.z, heading })
       }
       return
     }
@@ -2521,9 +2357,6 @@ export class SceneManager {
     this.applyTime(t)
     const overlayWas = this.overlay.visible
     this.overlay.visible = false
-    // Scans are editor staging only — never in exports (determinism contract).
-    const scansWas = this.scansGroup.visible
-    this.scansGroup.visible = false
     // Entities the filmmaker excluded from exports stay editor-only.
     const excludedStates: [THREE.Object3D, boolean][] = []
     for (const v of this.visuals.values()) {
@@ -2602,7 +2435,6 @@ export class SceneManager {
         t.mat.emissiveIntensity = w.intensity
       }
     })
-    this.scansGroup.visible = scansWas
     this.overlay.visible = overlayWas
     this.selectionBox.visible = selectionWas
     gizmo.visible = gizmoWas
@@ -2631,12 +2463,10 @@ export class SceneManager {
     this.applyTime(0)
     const overlayWas = this.overlay.visible
     const camBodyWas = this.cameraBody.visible
-    const scansWas = this.scansGroup.visible
     const marksWas = this.marksGroup.visible
     const pathsWas = this.pathsGroup.visible
     this.overlay.visible = true
     this.cameraBody.visible = true
-    this.scansGroup.visible = false
     // The blocking diagram is ABOUT the marks and paths — force them on even if
     // the editor HUD toggles have hidden them.
     this.marksGroup.visible = true
@@ -2645,7 +2475,6 @@ export class SceneManager {
     exportRenderer.render(this.scene, cam)
     this.overlay.visible = overlayWas
     this.cameraBody.visible = camBodyWas
-    this.scansGroup.visible = scansWas
     this.marksGroup.visible = marksWas
     this.pathsGroup.visible = pathsWas
   }

@@ -7,7 +7,6 @@ import {
   parseProject,
   validateProject
 } from '@engine/schema'
-import { generatePrompt } from '@engine/prompt'
 import { getProfile, BUILTIN_PROFILES } from '@engine/profiles'
 import { createActorMark, createCameraMark } from '@engine/schema'
 
@@ -88,49 +87,7 @@ describe('schema round-trip', () => {
   })
 })
 
-describe('prompt generation', () => {
-  function promptFixture() {
-    const doc = createProject('Prompt')
-    const scene = doc.scenes[0]!
-    const shot = scene.shots[0]!
-    const man = createEntity('person.man', 'Man', { x: 0, y: 0, z: 0 })
-    man.label = { text: 'THIEF', color: '#e5484d' }
-    scene.entities.push(man)
-    scene.blocking[0]!.tracks.push({
-      entityId: man.id,
-      marks: [
-        createActorMark({ x: 0, y: 0, z: 0 }, 0, 'walk'),
-        createActorMark({ x: 0, y: 0, z: -8 }, 3, 'run')
-      ]
-    })
-    shot.camera.marks.push(
-      createCameraMark({ x: 4, y: 1.6, z: 4 }, 0, 0, 0, 35),
-      createCameraMark({ x: 4, y: 1.6, z: -4 }, 5, 0, 0, 85)
-    )
-    return { scene, shot }
-  }
-
-  it('v5: short prompt with lens, label, and the motion-reference directive', () => {
-    const { scene, shot } = promptFixture()
-    const profile = getProfile('seedance-2')
-    const prompt = generatePrompt(scene, shot, profile)
-    expect(prompt).toContain('35mm')
-    expect(prompt).toContain('THIEF')
-    expect(prompt).toContain('strictly as a motion reference')
-    // No choreography dump — the reference video carries the detail.
-    expect(prompt).not.toContain('3s')
-    expect(prompt.toLowerCase()).not.toContain('zooms in')
-    expect(prompt.length).toBeLessThan(600)
-  })
-
-  it('every builtin profile produces a non-empty prompt', () => {
-    const { scene, shot } = promptFixture()
-    for (const p of BUILTIN_PROFILES) {
-      const prompt = generatePrompt(scene, shot, p)
-      expect(prompt.length).toBeGreaterThan(100)
-    }
-  })
-
+describe('generator profiles', () => {
   it('unknown profile ids fall back to the first builtin', () => {
     expect(getProfile('nope').id).toBe(BUILTIN_PROFILES[0]!.id)
   })

@@ -14,7 +14,6 @@ import {
 } from './export/exporter'
 import { registerControlHandler } from './control/handler'
 import { getProfile } from '@engine/profiles'
-import { MOTION_PRESETS } from '@engine/motions'
 import { ACTION_PRESETS } from '@engine/action-presets'
 import type { AspectId } from '@engine/types'
 
@@ -36,7 +35,6 @@ import type { AspectId } from '@engine/types'
     exportDims(getProfile(profileId), aspect, res),
   renderStillPngForTest,
   renderRawForTest,
-  MOTION_PRESETS,
   ACTION_PRESETS
 }
 

@@ -2,7 +2,7 @@
 /**
  * Viewport — React shell around SceneManager: canvas lifecycle, the shot
  * HUD, look-through framing overlays (thirds grid), placement/mark hints,
- * empty states, and the reference-video underlay.
+ * and empty states.
  */
 
 import { useEffect, useRef, useState } from 'react'
@@ -10,7 +10,6 @@ import { useStore } from '../store'
 import { emit, type FramingKind } from '../bus'
 import { SceneManager } from './SceneManager'
 import { registerSceneManager, getSceneManager as getSceneManagerSafe } from '../export/scene-access'
-import { ReferenceUnderlay, ReferenceControls } from './ReferenceUnderlay'
 import { LENS_SET, SHOT_SIZES } from '@engine/camera'
 import type { AspectId, ShotSizeId } from '@engine/types'
 
@@ -339,8 +338,6 @@ export function Viewport(): JSX.Element {
   const recording = useStore((s) => s.recording)
   const setRecording = useStore((s) => s.setRecording)
   const placingAssetId = useStore((s) => s.placingAssetId)
-  const placingSequence = useStore((s) => s.placingSequence)
-  const placingChoreography = useStore((s) => s.placingChoreography)
   const droppingMarks = useStore((s) => s.droppingMarks)
   const selection = useStore((s) => s.selection)
   const doc = useStore((s) => s.doc)
@@ -376,11 +373,7 @@ export function Viewport(): JSX.Element {
   const singleEntitySelected = selection?.kind === 'entity'
 
   let hint: string | null = null
-  if (placingChoreography)
-    hint = `Click the floor to stage this ${placingChoreography.kind} routine there (facing you) · Esc to cancel`
-  else if (placingSequence)
-    hint = `Click the floor to stage ${placingSequence.count} performers there (facing you) · Esc to cancel`
-  else if (placingAssetId) hint = `Click the floor to place · ${window.blockout.platform.alternateModifier}-click to place multiple · Esc to cancel`
+  if (placingAssetId) hint = `Click the floor to place · ${window.blockout.platform.alternateModifier}-click to place multiple · Esc to cancel`
   else if (droppingMarks && selection?.kind === 'entity')
     hint = 'Click the floor to drop marks in order · Esc when done'
   else if (droppingMarks && selection?.kind === 'camera')
@@ -446,7 +439,6 @@ export function Viewport(): JSX.Element {
                 {recording ? '■ Stop' : singleEntitySelected ? '● Record performer' : '● Record camera'}
               </button>
               <RecordControlToggle />
-              <ReferenceControls />
             </div>
           )}
           {mode === 'shoot' && <ShotSizeRow />}
@@ -465,7 +457,6 @@ export function Viewport(): JSX.Element {
           </div>
         </div>
       )}
-      {mode === 'shoot' && <ReferenceUnderlay />}
 
       {/* PiP live shot preview chrome */}
       {pipRect && !lookThrough && mode !== 'deliver' && (

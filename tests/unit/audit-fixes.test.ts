@@ -3,10 +3,8 @@
 import { describe, expect, it } from 'vitest'
 import { verticalFov, SENSORS } from '@engine/camera'
 import { sanitizeName, uniqueName } from '@engine/strings'
-import { generatePrompt } from '@engine/prompt'
-import { getProfile } from '@engine/profiles'
 import { ShotEvaluator } from '@engine/evaluate'
-import { createProject, createEntity, createActorMark, createCameraMark } from '@engine/schema'
+import { createProject, createEntity, createActorMark } from '@engine/schema'
 
 describe('audit fix: 9:16 optics cannot exceed the physical gate (finding 4)', () => {
   it('vertical crop is bounded by gate height', () => {
@@ -18,49 +16,6 @@ describe('audit fix: 9:16 optics cannot exceed the physical gate (finding 4)', (
   it('16:9 on Super 35 is unchanged (crop < gate height)', () => {
     const expected = 2 * Math.atan(SENSORS.super35.width / (16 / 9) / (2 * 35))
     expect(verticalFov('super35', 35, '16:9')).toBeCloseTo(expected, 9)
-  })
-})
-
-describe('v5 prompt: simple motion-reference directive, no choreography dump', () => {
-  function fixture() {
-    const doc = createProject('P')
-    const scene = doc.scenes[0]!
-    const shot = scene.shots[0]!
-    const man = createEntity('person.man', 'Man', { x: 0, y: 0, z: 0 })
-    man.label = { text: 'HERO', color: '#e5484d' }
-    scene.entities.push(man)
-    scene.blocking[0]!.tracks.push({
-      entityId: man.id,
-      marks: [
-        createActorMark({ x: 0, y: 0, z: 0 }, 0, 'walk'),
-        createActorMark({ x: 0, y: 0, z: -6 }, 4, 'run')
-      ]
-    })
-    shot.camera.marks.push(
-      createCameraMark({ x: 0, y: 1.6, z: 5 }, 0, 0, 0, 35),
-      createCameraMark({ x: 2, y: 1.6, z: 2 }, 4, 0.6, 0, 50)
-    )
-    return { scene, shot }
-  }
-
-  it('video-reference profiles get the plain motion-reference instruction', () => {
-    const { scene, shot } = fixture()
-    const prompt = generatePrompt(scene, shot, getProfile('seedance-2'))
-    expect(prompt).toContain('strictly as a motion reference')
-    expect(prompt).toContain('character blocking and movement')
-    expect(prompt).toContain('camera blocking, movement, and tracking')
-    expect(prompt).toContain('HERO')
-    expect(prompt).toContain('35mm')
-  })
-
-  it('never narrates marks, timings, or per-leg camera moves', () => {
-    const { scene, shot } = fixture()
-    const prompt = generatePrompt(scene, shot, getProfile('seedance-2'))
-    for (const banned of ['mark 1', 'mark 2', 'arriving at', 'pans left', 'pans right', 'pushes in', '0s to', 'total 5']) {
-      expect(prompt, `prompt must not contain "${banned}"`).not.toContain(banned)
-    }
-    // Short enough to paste and extend — a few sentences, not an essay.
-    expect(prompt.length).toBeLessThan(600)
   })
 })
 

@@ -9,11 +9,8 @@ import { useStore, currentProjectJson } from './store'
 import { Viewport } from './viewport/Viewport'
 import { Library } from './panels/Library'
 import { Inspector } from './panels/Inspector'
-import { ProjectRail } from './panels/ProjectRail'
 import { Timeline } from './panels/Timeline'
-import { DeliverPanel } from './panels/DeliverPanel'
 import { Toasts } from './panels/Toasts'
-import { HelpOverlay, BlockingCoach } from './panels/Help'
 import logoUrl from './assets/logo.png'
 import { DISTRIBUTION } from '../shared/distribution'
 
@@ -120,9 +117,6 @@ function Welcome(): JSX.Element {
         <button className="btn" onClick={onOpen}>
           Open Project…
         </button>
-        <button className="btn" onClick={() => useStore.getState().setHelpOpen(true)}>
-          ? Tutorial
-        </button>
       </div>
       <Credits />
     </div>
@@ -180,16 +174,8 @@ function useKeyboard(): void {
         // Toggle everywhere except Deliver (which is always the shot view) —
         // being stuck in look-through with no exit was a real trap.
         if (s.mode !== 'deliver') s.setLookThrough(!s.lookThrough)
-      } else if (e.key === '?') {
-        s.setHelpOpen(!s.helpOpen)
       } else if (e.key === 'Escape') {
-        if (s.helpOpen) {
-          s.setHelpOpen(false)
-          return
-        }
         s.setPlacingAsset(null)
-        s.setPlacingSequence(null)
-        s.setPlacingChoreography(null)
         s.setDroppingMarks(false)
         s.setSelection(null)
       } else if (e.key >= '1' && e.key <= '9') {
@@ -232,7 +218,6 @@ export function App(): JSX.Element {
         </div>
         <Welcome />
         <Toasts />
-        <HelpOverlay />
       </div>
     )
   }
@@ -259,13 +244,6 @@ export function App(): JSX.Element {
         <button className="btn small" onClick={onSave}>
           Save
         </button>
-        <button
-          className="btn small"
-          title="Help: quick start, how-do-I answers, shortcuts (?)"
-          onClick={() => useStore.getState().setHelpOpen(true)}
-        >
-          ? Help
-        </button>
       </div>
 
       {mode === 'deliver' ? (
@@ -273,12 +251,10 @@ export function App(): JSX.Element {
           <div className="deliver-preview">
             <Viewport />
           </div>
-          <DeliverPanel />
         </div>
       ) : (
         <div className="main">
           <div className="panel">
-            <ProjectRail />
             {mode === 'stage' && <Library />}
             <Credits compact />
           </div>
@@ -294,8 +270,6 @@ export function App(): JSX.Element {
         </div>
       )}
       <Toasts />
-      <HelpOverlay />
-      <BlockingCoach />
     </div>
   )
 }

@@ -1,4 +1,4 @@
-import type { BlockoutAPI } from '../preload/index'
+import type { BlockoutAPI } from './bridge-types'
 
 declare global {
   interface Window {

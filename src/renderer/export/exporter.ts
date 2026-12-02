@@ -10,13 +10,11 @@ import type { WallAdvisory } from '@engine/wall-advisory'
 
 import * as THREE from 'three'
 import { ASPECT_RATIOS } from '@engine/camera'
-import { generatePrompt } from '@engine/prompt'
 import { getProfile, BUILTIN_PROFILES, type GeneratorProfile } from '@engine/profiles'
 import { ShotEvaluator } from '@engine/evaluate'
 import type { ProjectDoc, Scene, Shot } from '@engine/types'
 import { useStore } from '../store'
 import { getSceneManager, type SceneManager } from './scene-access'
-import { buildComfyWorkflow } from './comfy'
 
 /** 'auto' = the profile's native size; 720p/1080p pin the SHORT edge. */
 export type ExportResolution = 'auto' | '720p' | '1080p'
@@ -343,13 +341,8 @@ export async function exportShot(opts: ExportOptions): Promise<ExportResult> {
       await canvasPng(canvas)
     )
 
-    // --- Prompt, metadata, ComfyUI workflow
-    await window.blockout.exportWriteFile(`${pkg}/prompt.txt`, generatePrompt(scene, shot, profile) + '\n')
+    // --- Metadata
     await window.blockout.exportWriteFile(`${pkg}/metadata.json`, buildMetadata(scene, shot, profile))
-    if (profile.refModes.includes('depthVideo') || profile.id.startsWith('wan') || profile.id.startsWith('ltx')) {
-      const workflow = buildComfyWorkflow(profile, shot, `${sanitize(shot.name)}_depth.mp4`, generatePrompt(scene, shot, profile))
-      await window.blockout.exportWriteFile(`${pkg}/comfyui-workflow.json`, workflow)
-    }
     await window.blockout.exportWriteFile(
       `${pkg}/README.txt`,
       [
@@ -363,7 +356,6 @@ export async function exportShot(opts: ExportOptions): Promise<ExportResult> {
         opts.passes.depth ? `  *_depth.mp4       depth pass (structure conditioning)` : null,
         opts.passes.normal ? `  *_normal.mp4      normal pass` : null,
         `  stills/           frame at every camera mark + first/last + top-down blocking diagram`,
-        `  prompt.txt        copy-paste prompt tailored to ${profile.name}`,
         `  metadata.json     machine-readable marks/lenses/timings`,
         ``
       ]
