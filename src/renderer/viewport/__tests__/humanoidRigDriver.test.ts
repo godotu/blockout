@@ -228,21 +228,50 @@ describe('body type scaling', () => {
     const heavy = attachHumanoidRigDriver(heavyRig.group, { bodyType: 'heavy' })
     expect(slim).not.toBeNull()
     expect(heavy).not.toBeNull()
-    const sChest = slimRig.bones['chest']!.scale
-    const hChest = heavyRig.bones['chest']!.scale
-    expect(hChest.x).toBeGreaterThan(sChest.x)
-    expect(hChest.z).toBeGreaterThan(sChest.z)
-    expect(sChest.y).toBeCloseTo(1)
-    expect(hChest.y).toBeCloseTo(1)
+    const chestWorldScaleX = (bone: THREE.Bone): number => {
+      bone.updateWorldMatrix(true, false)
+      const s = new THREE.Vector3()
+      bone.matrixWorld.decompose(new THREE.Vector3(), new THREE.Quaternion(), s)
+      return s.x
+    }
+    const sChest = chestWorldScaleX(slimRig.bones['chest']!)
+    const hChest = chestWorldScaleX(heavyRig.bones['chest']!)
+    expect(hChest).toBeGreaterThan(sChest)
+    expect(sChest).toBeGreaterThan(0.84 - 1e-6)
+    expect(hChest).toBeLessThan(1.24 + 1e-6)
+    expect(slimRig.bones['chest']!.scale.y).toBeCloseTo(1)
+    expect(heavyRig.bones['chest']!.scale.y).toBeCloseTo(1)
     // Leg Y length preserved — soles stay planted.
     expect(slimRig.bones['shinL']!.scale.y).toBeCloseTo(1)
   })
 
-  it('numeric build values clamp into [0.7, 1.55] and map through', () => {
+  it('inverse compensation keeps head world scale at 1 and arm length at bind', () => {
+    const rig = makeRig(MESH2MOTION)
+    attachHumanoidRigDriver(rig.group, { bodyType: 'heavy' })
+    rig.group.updateMatrixWorld(true)
+    for (const name of ['head', 'upperArmL', 'upperArmR'] as const) {
+      const bone = rig.bones[name]!
+      const s = new THREE.Vector3()
+      bone.matrixWorld.decompose(new THREE.Vector3(), new THREE.Quaternion(), s)
+      // Pose rotations under a non-uniform trunk scale introduce sub-0.5%
+      // shear; the compensation keeps the head/arms visually exact.
+      expect(s.x).toBeCloseTo(1, 2)
+      expect(s.z).toBeCloseTo(1, 2)
+    }
+    const ua = new THREE.Vector3().setFromMatrixPosition(rig.bones['upperArmL']!.matrixWorld)
+    const fa = new THREE.Vector3().setFromMatrixPosition(rig.bones['foreArmL']!.matrixWorld)
+    expect(ua.distanceTo(fa)).toBeCloseTo(0.3, 2)
+  })
+
+  it('numeric build values clamp the trunk width into [0.84, 1.24]', () => {
     const rig = makeRig(MESH2MOTION)
     const driver = attachHumanoidRigDriver(rig.group, { build: 2.5 })
-    expect(rig.bones['chest']!.scale.x).toBeGreaterThan(1.4)
     void driver
+    rig.bones['chest']!.updateWorldMatrix(true, false)
+    const s = new THREE.Vector3()
+    rig.bones['chest']!.matrixWorld.decompose(new THREE.Vector3(), new THREE.Quaternion(), s)
+    expect(s.x).toBeGreaterThan(1.2)
+    expect(s.x).toBeLessThan(1.25)
   })
 
   it('heightMeters rescales the model and plants the soles at y=0', () => {

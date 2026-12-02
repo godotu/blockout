@@ -8,18 +8,32 @@
  * procedural person in builders.ts (stand / walk / jog / run / sit /
  * crouch / lie / fall / gesture + 18 manual joint overrides).
  *
+ * Rotation engine — MODEL-SPACE CONJUGATION (exact for any exporter):
+ * every semantic motion is expressed as a rotation `R_model` about a
+ * MODEL-SPACE axis (character forward / right / up), then converted to the
+ * bone's local quaternion with the strict conjugated formula
+ *
+ *     Q_new_local = Q_parent^-1 * R_model * Q_parent * Q_bind_local
+ *
+ * applied parent-first, after restoring every bone to its bind pose. This
+ * is exact for any modeling software's bone rest orientation and any
+ * cm/m skeleton scaling — no per-rig axis probing, no inverted crouches,
+ * no backwards-folded knees.
+ *
  * Extras layered on top of the raw rig:
- *   - Clean matte clay-grey material (params.keepMaterial keeps the source).
- *   - Muted clay tint from a #rrggbb params.color (same clamp as builders).
- *   - 7-step body-type / numeric build: non-uniform X/Z bone scaling on
- *     hips/spine/chest/arms/thighs — Y length untouched so the feet stay
- *     planted.
+ *   - Clean matte clay material (params.keepMaterial keeps the source).
+ *   - Muted Morandi/plaster tint from a #rrggbb params.color.
+ *   - Body-type / numeric build: ONE gentle X/Z widening on the trunk root
+ *     (clamped [0.84, 1.24]) which the whole torso skin inherits; direct
+ *     children (neck / head / upper arms) get an exact inverse-compensated
+ *     scale so the head stays a perfect sphere and arm LENGTH is untouched.
  *   - Optional heightMeters normalization (rescale + sole at y=0).
- *   - Sculptural hair attachments (hairAttachments.ts).
+ *   - Sculptural hair attachments (hairAttachments.ts), de-scaled by the
+ *     head bone's WORLD scale so they stay visible on cm-scaled rigs.
  *
  * Every frame: restore the captured bind pose, apply the gait pose +
- * overrides, then clamp the whole model so its lowest point rests exactly
- * on y=0 — never floating, never sinking through the floor.
+ * overrides, then clamp the whole model so the lowest mapped BONE (not the
+ * unscaled bind-pose bounding box) rests exactly on y=0.
  */
 
 import * as THREE from 'three'
@@ -140,11 +154,35 @@ function resolveBuildScale(params?: Record<string, number | string | boolean>): 
   return 1
 }
 
+/**
+ * Hand-tuned trunk widths for the named build presets (visual coefficient
+ * tuning): gentle, natural shoulder-to-chest transition — never balloon-ish.
+ */
+const TRUNK_WIDTH_PRESETS: Record<string, number> = {
+  slim: 0.9,
+  athletic: 1.08,
+  heavy: 1.16,
+  obese: 1.22
+}
+
+/**
+ * Gentle visual widening for the trunk — clamped hard to [0.84, 1.24] so
+ * even `obese` never looks like a balloon or breaks skinning weights.
+ * Named presets use the tuned table above.
+ */
+function trunkWidthOf(buildScale: number, bodyType?: unknown): number {
+  if (typeof bodyType === 'string') {
+    const preset = TRUNK_WIDTH_PRESETS[bodyType.trim().toLowerCase()]
+    if (preset !== undefined) return preset
+  }
+  return THREE.MathUtils.clamp(1 + (buildScale - 1) * 0.55, 0.84, 1.24)
+}
+
 // ---------------------------------------------------------------------------
 // Muted clay tint (kept in step with builders.ts applyMutedTorsoTint)
 // ---------------------------------------------------------------------------
 
-const CLAY_BASE = 0x8a8a92
+const CLAY_BASE = 0xb8b5ae
 const HEX_RE = /^#[0-9a-f]{6}$/i
 
 function mutedClay(raw: string | null | undefined): THREE.Color {
@@ -157,53 +195,19 @@ function mutedClay(raw: string | null | undefined): THREE.Color {
   }
   const hsl = { h: 0, s: 0, l: 0 }
   src.getHSL(hsl, THREE.SRGBColorSpace)
+  // Gentle Morandi / plaster pastel: saturation squeezed low, lightness kept
+  // high — never a deep brown/green plastic block.
   return new THREE.Color().setHSL(
     hsl.h,
-    Math.min(hsl.s, 0.28),
-    THREE.MathUtils.clamp(hsl.l, 0.38, 0.6),
+    Math.min(hsl.s, 0.25),
+    THREE.MathUtils.clamp(hsl.l, 0.62, 0.72),
     THREE.SRGBColorSpace
   )
 }
 
 // ---------------------------------------------------------------------------
-// Axis resolution — map semantic motions onto the rig's actual bind axes
+// Driver attachment
 // ---------------------------------------------------------------------------
-
-const LOCAL_AXES = [
-  new THREE.Vector3(1, 0, 0),
-  new THREE.Vector3(-1, 0, 0),
-  new THREE.Vector3(0, 1, 0),
-  new THREE.Vector3(0, -1, 0),
-  new THREE.Vector3(0, 0, 1),
-  new THREE.Vector3(0, 0, -1)
-]
-const WORLD_X = new THREE.Vector3(1, 0, 0)
-const WORLD_Y = new THREE.Vector3(0, 1, 0)
-
-/**
- * Per-bone resolved rotation axes. For each semantic channel we recorded,
- * at attach time, which local axis best produces the intended world-space
- * motion of the child joint — so gait angles written for a standard
- * "forward is -Z, down is -Y" skeleton land correctly on any ecosystem rig.
- */
-interface BoneAxes {
-  /** Positive angle = child swings forward (-Z). */
-  swing?: THREE.Vector3
-  /** Positive angle = child bends backward/+Z (knee flex, elbow fold). */
-  bend?: THREE.Vector3
-  /** Positive angle = child lowers/downward (arm drop from T-pose). */
-  drop?: THREE.Vector3
-  /** Positive angle = child moves outward (abduction), per-side resolved. */
-  abduct?: THREE.Vector3
-  /** Positive angle = child top leans toward +X (lateral, right). */
-  lean?: THREE.Vector3
-  /** Local axis closest to world Y (twist). */
-  twist?: THREE.Vector3
-  /** Local axis closest to world X (whole-body pitch for lie/fall). */
-  pitch?: THREE.Vector3
-  /** Sign flip so pitch positive = prone tip (up-direction toward -Z). */
-  pitchSign?: number
-}
 
 interface BindPose {
   quaternion: THREE.Quaternion
@@ -217,100 +221,22 @@ export interface HumanoidRigDriver {
   mappedBones: string[]
 }
 
-function restChildDir(bone: THREE.Bone): THREE.Vector3 {
-  bone.updateWorldMatrix(true, false)
-  const p = new THREE.Vector3().setFromMatrixPosition(bone.matrixWorld)
-  const qw = new THREE.Quaternion()
-  bone.getWorldQuaternion(qw)
-  // Prefer the first child bone/joint; fall back to the bone's own +Y.
-  const child = bone.children.find((c) => (c as THREE.Bone).isBone) ?? bone.children[0]
-  const d = new THREE.Vector3(0, 1, 0).applyQuaternion(qw)
-  if (child) {
-    child.updateWorldMatrix(true, false)
-    const cp = new THREE.Vector3().setFromMatrixPosition(child.matrixWorld)
-    if (cp.distanceToSquared(p) > 1e-8) d.copy(cp).sub(p)
-  }
-  return d.normalize()
+/**
+ * Detect the model's own facing: +1 = the character's front points at +Z
+ * (the glTF/Mixamo/Mesh2Motion default), -1 = front points at -Z. Derived
+ * from the shoulder axis: the Left→Right arm vector IS the character's
+ * right direction, and right = (-facing, 0, 0).
+ */
+function detectFacingSign(map: HumanoidBoneMap): number {
+  const l = map.upperArmL
+  const r = map.upperArmR
+  if (!l || !r) return 1
+  const p1 = new THREE.Vector3().setFromMatrixPosition(l.matrixWorld)
+  const p2 = new THREE.Vector3().setFromMatrixPosition(r.matrixWorld)
+  const d = p2.sub(p1)
+  if (Math.abs(d.x) < 1e-6) return 1
+  return d.x > 0 ? -1 : 1
 }
-
-/** Local axis whose world rotation of child-offset `d` best moves along `motion`. */
-function pickSwingAxis(bone: THREE.Bone, d: THREE.Vector3, motion: THREE.Vector3): THREE.Vector3 {
-  const qw = new THREE.Quaternion()
-  bone.getWorldQuaternion(qw)
-  let best: THREE.Vector3 = LOCAL_AXES[0]!
-  let bestScore = -Infinity
-  const w = new THREE.Vector3()
-  const v = new THREE.Vector3()
-  for (const axis of LOCAL_AXES) {
-    w.copy(axis).applyQuaternion(qw)
-    v.copy(w).cross(d)
-    const score = v.dot(motion)
-    if (score > bestScore) {
-      bestScore = score
-      best = axis
-    }
-  }
-  return best
-}
-
-/** Local axis whose world direction best aligns with `target` (twist/pitch). */
-function pickAlignedAxis(bone: THREE.Bone, target: THREE.Vector3): { axis: THREE.Vector3; sign: number } {
-  const qw = new THREE.Quaternion()
-  bone.getWorldQuaternion(qw)
-  let best: THREE.Vector3 = LOCAL_AXES[0]!
-  let bestScore = -Infinity
-  const w = new THREE.Vector3()
-  for (const axis of LOCAL_AXES) {
-    w.copy(axis).applyQuaternion(qw)
-    const score = w.dot(target)
-    if (score > bestScore) {
-      bestScore = score
-      best = axis
-    }
-  }
-  return { axis: best, sign: bestScore >= 0 ? 1 : -1 }
-}
-
-function resolveAxes(bone: THREE.Bone, side: number): BoneAxes {
-  const d = restChildDir(bone)
-  const forward = new THREE.Vector3(0, 0, -1)
-  const backward = new THREE.Vector3(0, 0.4, 1).normalize()
-  const down = new THREE.Vector3(0, -1, 0)
-  const outward = new THREE.Vector3(side, 0, 0)
-  const rightLean = new THREE.Vector3(1, 0, 0)
-  const pitch = pickAlignedAxis(bone, WORLD_X)
-  // Whole-body pitch: positive = prone tip (the spine's up-direction rotates
-  // toward -Z). Verify with the up-direction as the "child" offset.
-  const up = new THREE.Vector3(0, 1, 0)
-  const qw = new THREE.Quaternion()
-  bone.getWorldQuaternion(qw)
-  const v = new THREE.Vector3().copy(pitch.axis).applyQuaternion(qw).cross(up)
-  const pitchSign = v.dot(forward) >= 0 ? pitch.sign : -pitch.sign
-  return {
-    swing: pickSwingAxis(bone, d, forward),
-    bend: pickSwingAxis(bone, d, backward),
-    drop: pickSwingAxis(bone, d, down),
-    abduct: pickSwingAxis(bone, d, outward),
-    lean: pickSwingAxis(bone, d, rightLean),
-    twist: pickAlignedAxis(bone, WORLD_Y).axis,
-    pitch: pitch.axis,
-    pitchSign
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Driver attachment
-// ---------------------------------------------------------------------------
-
-const BUILD_BONES: HumanoidBoneName[] = [
-  'hips',
-  'spine',
-  'chest',
-  'upperArmL',
-  'upperArmR',
-  'thighL',
-  'thighR'
-]
 
 /**
  * Try to attach the humanoid rig driver to an imported GLB scene graph.
@@ -333,21 +259,69 @@ export function attachHumanoidRigDriver(
     })
   }
 
-  // Base measurements: standing height + how far below the lowest mapped
-  // bone the geometry actually reaches (sole thickness / hair tip).
-  const baseBox = new THREE.Box3().setFromObject(scene)
-  const baseHeight = Math.max(0.2, baseBox.max.y - baseBox.min.y)
+  // Facing: measured from the rig itself (falls back to the glTF default +Z).
+  const facing =
+    typeof params?.facingSign === 'number' && Math.abs(params.facingSign) === 1
+      ? (params.facingSign as number)
+      : detectFacingSign(map)
+  const RIGHT = new THREE.Vector3(-facing, 0, 0) // character's right, model space
+  const FWD = new THREE.Vector3(0, 0, facing) // character's front, model space
+  const UP = new THREE.Vector3(0, 1, 0)
+
+  // T-Pose detection + per-arm side sign, measured straight from the bind
+  // pose: a T-Pose has the forearm offset mostly HORIZONTAL (|dx| > |dy|).
+  const armSide = new Map<'upperArmL' | 'upperArmR', number>()
+  const tposeArms = new Set<'upperArmL' | 'upperArmR'>()
+  for (const key of ['upperArmL', 'upperArmR'] as const) {
+    const foreName = key === 'upperArmL' ? 'foreArmL' : 'foreArmR'
+    const ua = map[key]
+    const fa = map[foreName]
+    if (!ua || !fa) continue
+    ua.updateWorldMatrix(true, false)
+    fa.updateWorldMatrix(true, false)
+    const p1 = new THREE.Vector3().setFromMatrixPosition(ua.matrixWorld)
+    const p2 = new THREE.Vector3().setFromMatrixPosition(fa.matrixWorld)
+    const dx = p2.x - p1.x
+    const dy = p2.y - p1.y
+    armSide.set(key, dx >= 0 ? 1 : -1)
+    if (Math.abs(dx) > Math.abs(dy)) tposeArms.add(key)
+  }
+
+  // Base measurements from the RAW BIND-POSE geometry. Deliberately NOT
+  // Box3.setFromObject(scene): on a SkinnedMesh that computes the skinned
+  // vertices at the CURRENT pose (useless/overwritten once we pose the
+  // bones). geometry.boundingBox transformed by the mesh's world matrix is
+  // the stable bind-pose footprint (sole thickness / hair tip).
+  const bindBox = new THREE.Box3()
+  const corner = new THREE.Vector3()
+  let bindBoxTouched = false
+  scene.updateWorldMatrix(true, true)
+  scene.traverse((obj) => {
+    const mesh = obj as THREE.Mesh
+    if (!(mesh.isMesh ?? false) || !mesh.geometry) return
+    const geo = mesh.geometry as THREE.BufferGeometry
+    if (geo.boundingBox == null) geo.computeBoundingBox()
+    const bb = geo.boundingBox as THREE.Box3
+    if (!bb) return
+    for (let i = 0; i < 8; i++) {
+      corner
+        .set(i & 1 ? bb.max.x : bb.min.x, i & 2 ? bb.max.y : bb.min.y, i & 4 ? bb.max.z : bb.min.z)
+        .applyMatrix4(mesh.matrixWorld)
+      if (bindBoxTouched) bindBox.expandByPoint(corner)
+      else {
+        bindBox.setFromPoints([corner])
+        bindBoxTouched = true
+      }
+    }
+  })
+  if (!bindBoxTouched) bindBox.setFromObject(scene)
+  const baseHeight = Math.max(0.2, bindBox.max.y - bindBox.min.y)
   let minBoneY = Infinity
   for (const bone of Object.values(map) as THREE.Bone[]) {
     const y = new THREE.Vector3().setFromMatrixPosition(bone.matrixWorld).y
     if (y < minBoneY) minBoneY = y
   }
-  const soleOffset = baseBox.min.y - minBoneY
-
-  // Build (fat/thin): non-uniform X/Z on the trunk and limb roots. Y stays
-  // at the bind scale so leg/arm lengths — and therefore grounding — are
-  // preserved exactly.
-  const buildScale = resolveBuildScale(params)
+  const soleOffset = bindBox.min.y - minBoneY
 
   // Height normalization: rescale the whole model, clamp to [0.75, 2.30].
   let heightScale = 1
@@ -357,9 +331,14 @@ export function attachHumanoidRigDriver(
   }
   scene.scale.setScalar(heightScale)
 
-  // Clay-grey material pass (unless the source materials are wanted).
+  // Clay material pass (unless the source materials are wanted).
   const bodyColor = mutedClay(typeof params?.color === 'string' ? params.color : null)
-  const clay = new THREE.MeshLambertMaterial({ color: bodyColor, flatShading: true })
+  const clay = new THREE.MeshStandardMaterial({
+    color: bodyColor,
+    roughness: 0.72,
+    metalness: 0.02,
+    flatShading: true
+  })
   const meshes: (THREE.Mesh | THREE.SkinnedMesh)[] = []
   if (params?.keepMaterial !== true) {
     scene.traverse((obj) => {
@@ -377,7 +356,7 @@ export function attachHumanoidRigDriver(
       meshes.push(mesh as THREE.SkinnedMesh)
       const mats = Array.isArray(mesh.material) ? [...mesh.material] : [mesh.material]
       mesh.material = mats.map((m) => {
-        const cm = (m as THREE.MeshLambertMaterial).clone()
+        const cm = (m as THREE.MeshStandardMaterial).clone()
         if (cm.color) {
           cm.userData.baseColor = cm.color.clone()
           cm.color.lerp(tint, 0.5)
@@ -387,74 +366,124 @@ export function attachHumanoidRigDriver(
     })
   }
 
+  // --- Build (fat/thin) -----------------------------------------------------
+  // ONE gentle X/Z widening `w` on the trunk ROOT; spine/chest keep their
+  // bind local scale, so every trunk bone ends up with world scale w — the
+  // torso skin fattens uniformly while NO length (Y) changes. Direct
+  // children of the topmost trunk bone (neck / head / upper arms / clavicles)
+  // get an exact inverse-compensated scale (bind / w) so their WORLD scale
+  // stays exactly 1: head stays a perfect sphere, arms stay their exact
+  // bind length — no 2-meter gibbon arms, no squashed skulls.
+  const buildScale = resolveBuildScale(params)
+  const trunkW = trunkWidthOf(buildScale, params?.bodyType ?? params?.build)
+  const COMPENSATED: HumanoidBoneName[] = ['neck', 'head', 'upperArmL', 'upperArmR']
+
   const applyBuild = (): void => {
-    for (const name of BUILD_BONES) {
-      const bone = map[name]
-      if (!bone) continue
-      const b = bind.get(bone)!
-      bone.scale.set(b.scale.x * buildScale, b.scale.y, b.scale.z * buildScale)
+    const trunkRoot = (map.hips ?? map.spine ?? map.chest) as THREE.Bone | undefined
+    if (!trunkRoot) return
+    const rootBind = bind.get(trunkRoot)!
+    trunkRoot.scale.set(rootBind.scale.x * trunkW, rootBind.scale.y, rootBind.scale.z * trunkW)
+    // Topmost trunk bone = the one the arms/head actually hang off.
+    const trunkTop = (map.chest ?? map.spine ?? map.hips) as THREE.Bone
+    // Neck/head/upperArms directly under the trunk get the exact inverse.
+    for (const name of COMPENSATED) {
+      const child = map[name]
+      if (!child || child.parent !== trunkTop) continue
+      const cb = bind.get(child)!
+      child.scale.set(cb.scale.x / trunkW, cb.scale.y, cb.scale.z / trunkW)
     }
   }
   applyBuild()
 
-  // Hair: attach to the head bone, sized from the head's bounding radius.
+  // Hair: attach to the head bone, sized from the bind skeleton's real
+  // head radius (head ≈ 6.8% of standing height), then DE-SCALED by the
+  // head bone's current WORLD scale — on a cm-scaled rig (internal 0.01
+  // bone scale) an unscaled hair group would shrink to 1mm and vanish.
   const hair = typeof params?.hair === 'string' ? params.hair : undefined
   if (hair && hair !== 'keep') {
     const head = map.head
     if (head) {
       head.updateWorldMatrix(true, false)
-      const headBox = new THREE.Box3().setFromObject(head)
-      const size = headBox.getSize(new THREE.Vector3())
-      const headRadius = Math.max(size.x, size.y, size.z) * 0.5
+      const ws = head.getWorldScale(new THREE.Vector3())
+      const headRadius = Math.max(0.02, baseHeight * 0.068)
       const attachment = buildHairAttachment(hair, headRadius)
-      if (attachment) head.add(attachment)
+      if (attachment) {
+        attachment.scale.set(1 / Math.max(ws.x, 1e-6), 1 / Math.max(ws.y, 1e-6), 1 / Math.max(ws.z, 1e-6))
+        // Sit the hair on the head CROWN: the head bone origin sits at the
+        // base of the skull/neck, so lift headRadius*1.25 along the model
+        // world +Y (transformed into the head bone's local frame) — the
+        // hair then caps the skull without covering the face or chin.
+        const hq = head.getWorldQuaternion(new THREE.Quaternion())
+        const upLocal = new THREE.Vector3(0, headRadius * 1.25, 0).applyQuaternion(hq.invert())
+        attachment.position.copy(upLocal)
+        // bald / grey styles read as elderly silver grey, softly tinted.
+        if (hair === 'bald' || hair === 'grey') {
+          const silver = new THREE.Color(0xaeb0b5)
+          attachment.traverse((obj) => {
+            const mesh = obj as THREE.Mesh
+            if (!(mesh.isMesh ?? false)) return
+            const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+            for (const m of mats as THREE.MeshStandardMaterial[]) {
+              if (m?.color) m.color.lerp(silver, 0.65)
+            }
+          })
+        }
+        head.add(attachment)
+      }
     }
   }
 
-  // Resolve per-bone semantic axes against the actual bind orientation.
-  const axes = new Map<THREE.Bone, BoneAxes>()
-  const sideOf = (n: HumanoidBoneName) => (n.endsWith('L') ? -1 : 1)
-  for (const [name, bone] of Object.entries(map) as [HumanoidBoneName, THREE.Bone][]) {
-    axes.set(bone, resolveAxes(bone, sideOf(name)))
+  // Bones ordered parent-first so conjugation always sees the parent's
+  // already-updated world quaternion.
+  const depthOf = (bone: THREE.Object3D): number => {
+    let d = 0
+    for (let o = bone.parent; o; o = o.parent) d++
+    return d
   }
+  const orderedBones = (Object.values(map) as THREE.Bone[]).sort(
+    (a, b) => depthOf(a) - depthOf(b)
+  )
 
-  const tmpQ = new THREE.Quaternion()
-  const applyRot = (
-    name: HumanoidBoneName,
-    channel: Exclude<keyof BoneAxes, 'pitchSign'>,
-    angle: number,
-    sign = 1
-  ): void => {
+  // Pending MODEL-SPACE rotations per bone, accumulated during pose setup.
+  const pending = new Map<THREE.Bone, THREE.Quaternion>()
+  const tmpR = new THREE.Quaternion()
+  const mrot = (name: HumanoidBoneName, axis: THREE.Vector3, angle: number): void => {
     const bone = map[name]
     if (!bone || angle === 0) return
-    const axis = axes.get(bone)![channel]
-    if (!axis) return
-    tmpQ.setFromAxisAngle(axis, angle * sign)
-    bone.quaternion.multiply(tmpQ)
+    tmpR.setFromAxisAngle(axis, angle)
+    const cur = pending.get(bone)
+    if (cur) {
+      cur.premultiply(tmpR) // apply the accumulated rotation first, then this
+    } else {
+      pending.set(bone, tmpR.clone())
+    }
   }
 
   const mappedBones = Object.keys(map)
 
   const animate = (input: AnimInput): void => {
-    // 1. Restore the captured bind pose.
+    // 1. Restore the captured bind pose (rotations, positions, scales).
     for (const [bone, b] of bind) {
       bone.quaternion.copy(b.quaternion)
       bone.position.copy(b.position)
       bone.scale.copy(b.scale)
     }
     applyBuild()
+    pending.clear()
 
-    // 2. Gait pose — same semantics as the procedural person in builders.ts.
+    // 2. Gait pose — model-space semantics. Absolute shin angles are derived
+    //    from hip flexion: shinAbs = hipAngle - kneeFlex (knee flex ≥ 0).
     const p = input.phase
     const swing = Math.sin(p * Math.PI * 2)
-    let bodyPitch = 0
+    let bodyPitch = 0 // root pitch about the model RIGHT axis (lie/fall)
 
     switch (input.gait) {
       case 'stand':
       case 'gesture': {
         if (input.gait === 'gesture') {
-          applyRot('upperArmR', 'swing', -2.3)
-          applyRot('foreArmR', 'bend', -0.4 + Math.sin(input.time * 2) * 0.3)
+          // Right arm raised, hand gesturing.
+          mrot('upperArmR', RIGHT, -2.3)
+          mrot('foreArmR', RIGHT, -0.4 + Math.sin(input.time * 2) * 0.3)
         }
         break
       }
@@ -463,105 +492,139 @@ export function attachHumanoidRigDriver(
       case 'run': {
         const amp = input.gait === 'walk' ? 0.5 : input.gait === 'jog' ? 0.8 : 1.1
         const legAngle = swing * amp
-        applyRot('thighL', 'swing', legAngle)
-        applyRot('thighR', 'swing', -legAngle)
-        applyRot('shinL', 'bend', Math.max(0, -Math.sin(p * Math.PI * 2)) * 0.8)
-        applyRot('shinR', 'bend', Math.max(0, -Math.sin(p * Math.PI * 2 + Math.PI)) * 0.8)
-        applyRot('footL', 'bend', 0.15)
-        applyRot('footR', 'bend', 0.15)
-        applyRot('upperArmL', 'swing', -legAngle * 0.8)
-        applyRot('upperArmR', 'swing', legAngle * 0.8)
-        applyRot('foreArmL', 'bend', 0.3)
-        applyRot('foreArmR', 'bend', 0.3)
-        if (input.gait === 'run') bodyPitch = 0.15
+        mrot('thighL', RIGHT, legAngle)
+        mrot('thighR', RIGHT, -legAngle)
+        // Rear leg knee flexes (foot kicks up behind): absolute shin angle.
+        mrot('shinL', RIGHT, legAngle - Math.max(0, -swing) * 0.8)
+        mrot('shinR', RIGHT, -legAngle - Math.max(0, swing) * 0.8)
+        mrot('upperArmL', RIGHT, -legAngle * 0.8)
+        mrot('upperArmR', RIGHT, legAngle * 0.8)
+        mrot('foreArmL', RIGHT, -0.3)
+        mrot('foreArmR', RIGHT, -0.3)
+        if (input.gait === 'run') {
+          mrot('spine', RIGHT, 0.09)
+          mrot('chest', RIGHT, 0.09)
+        }
         break
       }
       case 'crouch': {
-        const hip = 1.85
-        const knee = 2.05
-        applyRot('thighL', 'swing', hip)
-        applyRot('thighR', 'swing', hip)
-        applyRot('shinL', 'bend', knee)
-        applyRot('shinR', 'bend', knee)
-        bodyPitch = 0.55
-        applyRot('upperArmL', 'swing', 0.65)
-        applyRot('upperArmR', 'swing', 0.65)
-        applyRot('foreArmL', 'bend', -0.35)
-        applyRot('foreArmR', 'bend', -0.35)
+        // Deep squat: thighs 105° forward, knees flexed so the shins come
+        // back down (105° - 115° = -10° absolute, feet under the hips),
+        // torso leaning forward a gentle 22° total. NEVER an inversion.
+        const hip = (105 * Math.PI) / 180
+        const knee = (115 * Math.PI) / 180
+        mrot('thighL', RIGHT, hip)
+        mrot('thighR', RIGHT, hip)
+        // Knees fold BACK: -115° about the model right axis (opposite sign
+        // to the thigh flexion) so the shins tuck slightly behind, feet
+        // flat on the ground, weight balanced over the soles.
+        mrot('shinL', RIGHT, -knee)
+        mrot('shinR', RIGHT, -knee)
+        mrot('spine', RIGHT, 0.13)
+        mrot('chest', RIGHT, 0.25)
+        // Arms naturally bent in front of the body.
+        mrot('upperArmL', RIGHT, -0.35)
+        mrot('upperArmR', RIGHT, -0.35)
+        mrot('foreArmL', RIGHT, -0.5)
+        mrot('foreArmR', RIGHT, -0.5)
         break
       }
       case 'sit': {
-        applyRot('thighL', 'swing', Math.PI / 2)
-        applyRot('thighR', 'swing', Math.PI / 2)
-        applyRot('shinL', 'bend', Math.PI / 2)
-        applyRot('shinR', 'bend', Math.PI / 2)
+        // Chair sit: thighs 90° forward (horizontal), knees flexed 90° so
+        // the shins hang straight down, torso upright.
+        const hip = Math.PI / 2
+        mrot('thighL', RIGHT, hip)
+        mrot('thighR', RIGHT, hip)
+        // Knees fold DOWN: shins rotate -90° (opposite sign to the thigh's
+        // +90°) so they hang vertically, feet level on the floor.
+        mrot('shinL', RIGHT, -Math.PI / 2)
+        mrot('shinR', RIGHT, -Math.PI / 2)
         break
       }
       case 'lie': {
-        bodyPitch = Math.PI / 2
+        // Whole-body root pitch: lie flat on the back, face up.
+        bodyPitch = (Math.PI / 2) * facing
         break
       }
       case 'fall': {
-        bodyPitch = -1.4
-        applyRot('upperArmL', 'swing', -2.2)
-        applyRot('upperArmR', 'swing', -2.2)
-        applyRot('thighL', 'swing', 0.3)
-        applyRot('thighR', 'swing', -0.2)
+        bodyPitch = -1.4 * facing
+        mrot('upperArmL', RIGHT, -2.2)
+        mrot('upperArmR', RIGHT, -2.2)
+        mrot('thighL', RIGHT, 0.3)
+        mrot('thighR', RIGHT, -0.2)
         break
       }
     }
 
-    // Natural stance: lower the T-pose arms toward the sides, slight spread.
-    applyRot('upperArmL', 'drop', 1.2)
-    applyRot('upperArmR', 'drop', 1.2)
-    applyRot('upperArmL', 'abduct', 0.12)
-    applyRot('upperArmR', 'abduct', 0.12)
-
-    // Whole-body pitch (lie/fall/run lean) — applied on the hips.
-    if (bodyPitch !== 0 && map.hips) {
-      const hipsAxes = axes.get(map.hips)!
-      const pitchAxis = hipsAxes.pitch!
-      tmpQ.setFromAxisAngle(pitchAxis, bodyPitch * hipsAxes.pitchSign!)
-      map.hips.quaternion.multiply(tmpQ)
+    // Natural stance: T-Pose arms folded down against the sides. Rotation
+    // is about the model FORWARD axis; the sign is derived from which side
+    // of the body the arm is actually on (measured at attach time).
+    for (const key of ['upperArmL', 'upperArmR'] as const) {
+      const s = armSide.get(key) ?? (key === 'upperArmL' ? -1 : 1)
+      if (tposeArms.has(key)) {
+        mrot(key, FWD, -facing * s * ((68 * Math.PI) / 180)) // ±68° down from the T — keeps arms clear of the ribcage
+      }
+      mrot(key, FWD, facing * s * 0.12) // slight outward spread
     }
 
     // 3. Manual joint overrides on top of the gait (18 channels, same keys
-    //    and signs as the procedural person).
+    //    as the procedural person), expressed in model space.
     const ov = input.overrides
     if (ov) {
-      applyRot('upperArmL', 'swing', ov.shoulderLX ?? 0)
-      applyRot('upperArmR', 'swing', ov.shoulderRX ?? 0)
-      applyRot('upperArmL', 'abduct', ov.shoulderLZ ?? 0)
-      applyRot('upperArmR', 'abduct', -(ov.shoulderRZ ?? 0))
-      applyRot('foreArmL', 'bend', -(ov.elbowL ?? 0))
-      applyRot('foreArmR', 'bend', -(ov.elbowR ?? 0))
-      applyRot('thighL', 'swing', ov.hipLX ?? 0)
-      applyRot('thighR', 'swing', ov.hipRX ?? 0)
-      applyRot('thighL', 'abduct', ov.hipLZ ?? 0)
-      applyRot('thighR', 'abduct', -(ov.hipRZ ?? 0))
-      applyRot('shinL', 'bend', ov.kneeL ?? 0)
-      applyRot('shinR', 'bend', ov.kneeR ?? 0)
-      applyRot('spine', 'swing', ov.torsoX ?? 0)
-      applyRot('chest', 'swing', (ov.torsoX ?? 0) * 0.6)
-      if (map.spine) {
-        const a = axes.get(map.spine)!.twist!
-        tmpQ.setFromAxisAngle(a, ov.torsoY ?? 0)
-        map.spine.quaternion.multiply(tmpQ)
-      }
-      applyRot('chest', 'lean', -(ov.torsoZ ?? 0))
-      applyRot('neck', 'swing', ov.headX ?? 0)
-      applyRot('head', 'swing', ov.headX ?? 0)
-      if (map.head) {
-        const a = axes.get(map.head)!.twist!
-        tmpQ.setFromAxisAngle(a, ov.headY ?? 0)
-        map.head.quaternion.multiply(tmpQ)
-      }
-      applyRot('head', 'lean', -(ov.headZ ?? 0))
+      mrot('upperArmL', RIGHT, ov.shoulderLX ?? 0)
+      mrot('upperArmR', RIGHT, ov.shoulderRX ?? 0)
+      const sL = armSide.get('upperArmL') ?? -1
+      const sR = armSide.get('upperArmR') ?? 1
+      mrot('upperArmL', FWD, facing * sL * (ov.shoulderLZ ?? 0))
+      mrot('upperArmR', FWD, facing * sR * -(ov.shoulderRZ ?? 0))
+      mrot('foreArmL', RIGHT, -(ov.elbowL ?? 0))
+      mrot('foreArmR', RIGHT, -(ov.elbowR ?? 0))
+      mrot('thighL', RIGHT, ov.hipLX ?? 0)
+      mrot('thighR', RIGHT, ov.hipRX ?? 0)
+      mrot('thighL', FWD, facing * sL * (ov.hipLZ ?? 0))
+      mrot('thighR', FWD, facing * sR * -(ov.hipRZ ?? 0))
+      mrot('shinL', RIGHT, -(ov.kneeL ?? 0))
+      mrot('shinR', RIGHT, -(ov.kneeR ?? 0))
+      mrot('spine', RIGHT, ov.torsoX ?? 0)
+      mrot('chest', RIGHT, (ov.torsoX ?? 0) * 0.6)
+      mrot('spine', UP, ov.torsoY ?? 0)
+      mrot('chest', FWD, facing * -(ov.torsoZ ?? 0))
+      mrot('neck', RIGHT, ov.headX ?? 0)
+      mrot('head', RIGHT, ov.headX ?? 0)
+      mrot('head', UP, ov.headY ?? 0)
+      mrot('head', FWD, facing * -(ov.headZ ?? 0))
     }
 
-    // 4. Ground clamp: compute the lowest mapped bone in model space (with
-    //    our clamp offset zeroed, so it never accumulates), then lift the
-    //    whole model so the measured sole plane rests exactly at y=0.
+    // 4. Conjugated application, parent-first: for every bone with a
+    //    pending model-space rotation R:
+    //        Q_local = Q_parent^-1 * R * Q_parent * Q_bind
+    //    Q_parent is read from the parent's freshly updated world matrix,
+    //    which (because of the ordering) already contains ITS new pose.
+    const Qp = new THREE.Quaternion()
+    const tmpV = new THREE.Vector3()
+    const tmpS = new THREE.Vector3()
+    for (const bone of orderedBones) {
+      const q = pending.get(bone)
+      if (!q) continue
+      const parentObj = bone.parent
+      if (parentObj) {
+        parentObj.updateWorldMatrix(true, false)
+        parentObj.matrixWorld.decompose(tmpV, Qp, tmpS)
+        bone.quaternion.copy(Qp).invert().multiply(q).multiply(Qp).multiply(bind.get(bone)!.quaternion)
+      } else {
+        bone.quaternion.copy(q).multiply(bind.get(bone)!.quaternion)
+      }
+    }
+    pending.clear()
+
+    // 5. Whole-body root pitch (lie / fall) — on the MODEL ROOT node, not
+    //    just the hips, so the entire figure pivots as a rigid body.
+    scene.quaternion.setFromAxisAngle(RIGHT, bodyPitch)
+
+    // 6. Ground clamp: lowest mapped BONE world Y (Box3.setFromObject on a
+    //    SkinnedMesh only sees unscaled bind-pose vertices — bones are the
+    //    precise, pose-aware signal). Lift the model so the sole plane
+    //    rests exactly at y=0.
     scene.position.y = 0
     scene.updateMatrixWorld(true)
     let minY = Infinity
@@ -572,7 +635,7 @@ export function attachHumanoidRigDriver(
     // Breathing bob for stand/gesture (same amplitude as builders).
     const bob =
       input.gait === 'stand' || input.gait === 'gesture' ? Math.sin(input.time * 1.5) * 0.005 : 0
-    scene.position.y = -(minY + soleOffset) + bob
+    scene.position.y = -(minY + soleOffset * heightScale) + bob
     scene.updateMatrixWorld(true)
   }
 
@@ -584,7 +647,7 @@ export function attachHumanoidRigDriver(
     } else {
       for (const mesh of meshes) {
         const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
-        for (const m of mats as THREE.MeshLambertMaterial[]) {
+        for (const m of mats as THREE.MeshStandardMaterial[]) {
           if (m.userData?.baseColor) {
             m.color.copy(m.userData.baseColor as THREE.Color).lerp(target, 0.5)
           }
