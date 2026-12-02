@@ -11,6 +11,7 @@
 import * as THREE from 'three'
 import type { GaitId } from '@engine/types'
 import { assetSpec } from '@engine/assets'
+import { resolvePersonSpec, ELDERLY_POSE, elderlyPoseWeight } from './personParams'
 
 export interface AnimInput {
   gait: GaitId
@@ -147,11 +148,6 @@ function makeSetTint(root: THREE.Object3D): (color: string | null) => void {
   }
 }
 
-function numParam(params: Record<string, number | string> | undefined, key: string, def: number): number {
-  const v = params?.[key]
-  return typeof v === 'number' ? v : def
-}
-
 // ---------------------------------------------------------------------------
 // PERSON — articulated capsule mannequin
 // ---------------------------------------------------------------------------
@@ -168,23 +164,22 @@ interface PersonJoints {
   shoulderR: THREE.Group
   elbowL: THREE.Group
   elbowR: THREE.Group
-  legLen: number
+  footL: THREE.Mesh
+  footR: THREE.Mesh
+  legLen: number // hip-pivot height above the soles (thigh + shin)
+  thighLen: number
+  shinLen: number
+  footLen: number
   scale: number
-  baseLean: number // constant forward lean (elderly)
+  restAbd: number // static shoulder abduction keeping arms clear of the torso
+  lieY: number // root height that rests the prone body on the ground
+  elderly: boolean
 }
 
 function buildPerson(assetId: string, params?: Record<string, number | string>): BuiltAsset {
   const spec = assetSpec(assetId)
-  const hMul = Math.min(1.2, Math.max(0.8, numParam(params, 'height', 1)))
-  const buildMul = Math.min(1.3, Math.max(0.8, numParam(params, 'build', 1)))
-  const H = spec.height * hMul
-  const s = H / 1.78 // normalize proportions to a 1.78m reference
-  const w = buildMul
-
-  const legLen = H * 0.47
-  const headR = H * 0.13 * 0.5
-  const torsoLen = H - legLen - headR * 2
-  const bodyW = 0.34 * s * w
+  const A = resolvePersonSpec(assetId, { height: spec.height, footprint: spec.footprint }, params)
+  const t = A.torsoLen
 
   const group = new THREE.Group()
   group.name = assetId
@@ -192,47 +187,105 @@ function buildPerson(assetId: string, params?: Record<string, number | string>):
   const root = grp(0, 0, 0)
   group.add(root)
 
-  // Pelvis sits at top of legs.
-  const pelvisY = legLen
-  const pelvis = grp(0, pelvisY, 0)
+  // Pelvis segment — a rounded ellipsoid (hips at top of legs).
+  const pelvis = grp(0, A.legLen, 0)
   root.add(pelvis)
-
-  const pelvisMesh = box(bodyW, 0.18 * s, 0.2 * s, 0x83838b)
-  pelvisMesh.position.y = 0.02 * s
+  const pelvisMesh = sphere(1, 0x83838b, 14)
+  pelvisMesh.name = 'pPelvis'
+  pelvisMesh.scale.set(A.hipW * 0.5, t * 0.077, A.hipZ * 0.5)
+  pelvisMesh.position.y = -0.03 * t
   pelvis.add(pelvisMesh)
 
-  // Torso pivots at pelvis, extends up.
-  const torso = grp(0, 0.08 * s, 0)
+  // Torso pivots just above the hip line.
+  const torso = grp(0, 0.08 * t, 0)
   pelvis.add(torso)
-  const torsoMesh = capsule(bodyW * 0.5, torsoLen * 0.7, 0x8f8f97)
-  torsoMesh.position.y = torsoLen * 0.5
-  torso.add(torsoMesh)
 
-  // Neck + head.
-  const head = grp(0, torsoLen, 0)
+  // Lumbar core — a squashed sphere bridging pelvis↔torso so deep bends and
+  // twists never open a seam.
+  const lumbar = sphere(1, 0x83838b, 12)
+  lumbar.name = 'pLumbar'
+  // Kept strictly inside the waist silhouette in Z (capped, half-shifted with
+  // the belly) so it never inflates the back contour on fat builds.
+  lumbar.scale.set(A.waistW * 0.49, t * 0.1, Math.min(A.waistZ, A.waistW) * 0.4)
+  lumbar.position.set(0, 0.02 * t, A.bellyZ * 0.5)
+  torso.add(lumbar)
+
+  // Waist/belly segment; bellyCenterZ shifts it forward (+Z) for fat builds
+  // while the spine side stays put.
+  const waist = cyl(A.waistW * 0.5, A.waistW * 0.5, t * 0.32, 0x8f8f97)
+  waist.name = 'pWaist'
+  waist.scale.z = A.waistZ / A.waistW
+  waist.position.set(0, 0.12 * t, A.bellyZ)
+  torso.add(waist)
+
+  // Ribcage — lower cone tapering shoulder→waist + straight upper section
+  // that carries the shoulder width measurement.
+  const ribLow = cyl(A.shoulderW * 0.49, A.waistW * 0.5, t * 0.3, 0x8f8f97)
+  ribLow.name = 'pRibLow'
+  ribLow.scale.z = A.chestZ / A.shoulderW
+  ribLow.position.y = 0.43 * t
+  torso.add(ribLow)
+  const ribUp = cyl(A.shoulderW * 0.5, A.shoulderW * 0.49, t * 0.22, 0x8f8f97)
+  ribUp.name = 'pRibUp'
+  ribUp.scale.z = A.chestZ / A.shoulderW
+  ribUp.position.y = 0.69 * t
+  torso.add(ribUp)
+
+  // Chest blend ellipsoid: prominent bust on the woman, subtle pec volume on
+  // the man. Restrained — a single fused volume, not two spheres.
+  const bust = sphere(1, 0x90909a, 12)
+  bust.name = 'pBust'
+  bust.scale.set(A.headW * 0.55, A.headH * 0.3, A.bustZ + 0.045)
+  bust.position.set(0, 0.54 * t, A.chestZ * 0.275)
+  torso.add(bust)
+
+  // Neck + head. The head group MUST stay the first Group child of the torso
+  // — tests navigate the rig positionally.
+  const head = grp(0, 0.92 * t, 0)
   torso.add(head)
-  const neck = cyl(0.05 * s, 0.05 * s, 0.08 * s, 0x83838b)
-  neck.position.y = 0.04 * s
+  const neckR = 0.05 * (A.targetH / 1.78)
+  const neck = cyl(neckR, neckR * 1.1, A.neckH, 0x83838b)
+  neck.name = 'pNeck'
+  neck.position.y = A.neckH * 0.5
   head.add(neck)
-  const headMesh = sphere(headR, 0x94949c)
-  headMesh.position.y = headR + 0.06 * s
+  const headMesh = sphere(A.headH * 0.5, 0x94949c, 14)
+  headMesh.name = 'pHead'
+  headMesh.scale.set(A.headW / A.headH, 1, (A.headW / A.headH) * 0.92)
+  headMesh.position.y = A.neckH + A.headH * 0.5
   head.add(headMesh)
 
-  // Arms — shoulders at top of torso.
-  const shoulderY = torsoLen * 0.92
-  const armR = 0.055 * s * w
-  const upperArmLen = torsoLen * 0.5
-  const lowerArmLen = torsoLen * 0.48
+  // Arms — tapered (deltoid → wrist), pivoting inside the shoulder line.
+  const upperArmLen = t * 0.5
+  const lowerArmLen = t * 0.48
+  const shoulderPivotX = A.shoulderW * 0.47
+  const shoulderY = 0.7 * t
+  // Static abduction: arms must clear the waist/hip silhouette for every
+  // body type (zero insertion), women get extra waist negative space. The
+  // angles are solved at the true band depths (waist-band top is the worst
+  // point: the flare grows with depth), with the arm radius taken from its
+  // linear taper at that depth (upper 1.02 → forearm-top 0.84).
+  const shoulderWorldY = A.legLen + 0.78 * t
+  const dShallow = Math.max(0.05, shoulderWorldY - 0.56 * A.targetH)
+  const dDeep = Math.max(0.05, Math.min(shoulderWorldY - 0.38 * A.targetH, upperArmLen + lowerArmLen))
+  const armRAt = (d: number): number => {
+    const f = Math.min(1, Math.max(0, d / upperArmLen))
+    return A.upperArmR * (1.02 - 0.18 * f)
+  }
+  const clearW = (A.waistW * 0.5 + 0.003 + armRAt(dShallow) - shoulderPivotX) / Math.max(0.1, dShallow)
+  const clearH = (A.hipW * 0.5 + 0.003 + armRAt(dDeep) - shoulderPivotX) / Math.max(0.1, dDeep)
+  const restAbd = Math.asin(Math.min(0.85, Math.max(0, clearW, clearH))) + (A.isWoman ? 0.065 : 0)
 
   const mkArm = (side: number) => {
-    const shoulder = grp(side * bodyW * 0.55, shoulderY, 0)
+    const shoulder = grp(side * shoulderPivotX, shoulderY, 0)
     torso.add(shoulder)
-    const upper = capsule(armR, upperArmLen * 0.7, 0x88888f)
+    const upper = cyl(A.upperArmR * 1.02, A.upperArmR * 0.9, upperArmLen, 0x88888f)
+    upper.name = `pArmUpper_${side < 0 ? 'L' : 'R'}`
     upper.position.y = -upperArmLen * 0.5
     shoulder.add(upper)
     const elbow = grp(0, -upperArmLen, 0)
     shoulder.add(elbow)
-    const lower = capsule(armR * 0.9, lowerArmLen * 0.7, 0x8c8c94)
+    const lower = cyl(A.upperArmR * 0.84, A.lowerArmR, lowerArmLen, 0x8c8c94)
+    lower.name = `pArmLower_${side < 0 ? 'L' : 'R'}`
     lower.position.y = -lowerArmLen * 0.5
     elbow.add(lower)
     return { shoulder, elbow }
@@ -240,32 +293,42 @@ function buildPerson(assetId: string, params?: Record<string, number | string>):
   const armL = mkArm(-1)
   const armR2 = mkArm(1)
 
-  // Legs — hips at pelvis.
-  const legR = 0.075 * s * w
-  const upperLegLen = legLen * 0.52
-  const lowerLegLen = legLen * 0.48
+  // Legs — tapered thigh→ankle, foot box with its sole flush at ankle height.
+  const hipX = A.hipW * 0.28
+  const footLen = A.footH * 3.2
 
   const mkLeg = (side: number) => {
-    const hip = grp(side * bodyW * 0.28, 0, 0)
+    const hip = grp(side * hipX, 0, 0)
     pelvis.add(hip)
-    const upper = capsule(legR, upperLegLen * 0.7, 0x86868e)
-    upper.position.y = -upperLegLen * 0.5
+    const upper = cyl(A.thighR * 1.05, A.thighR * 0.86, A.thighLen, 0x86868e)
+    upper.name = `pThigh_${side < 0 ? 'L' : 'R'}`
+    upper.position.y = -A.thighLen * 0.5
     hip.add(upper)
-    const knee = grp(0, -upperLegLen, 0)
+    const knee = grp(0, -A.thighLen, 0)
     hip.add(knee)
-    const lower = capsule(legR * 0.85, lowerLegLen * 0.7, 0x8a8a92)
-    lower.position.y = -lowerLegLen * 0.5
+    const lower = cyl(A.thighR * 0.72, A.calfR, A.shinLen, 0x8a8a92)
+    lower.name = `pShin_${side < 0 ? 'L' : 'R'}`
+    lower.position.y = -A.shinLen * 0.5
     knee.add(lower)
-    // Foot.
-    const foot = box(legR * 2, 0.06 * s, 0.22 * s, 0x6f6f76)
-    foot.position.set(0, -lowerLegLen + 0.03 * s, -0.05 * s)
+    const foot = box(A.thighR * 2.2, A.footH, footLen, 0x6f6f76)
+    foot.name = `pFoot_${side < 0 ? 'L' : 'R'}`
+    foot.geometry.translate(0, A.footH * 0.5, 0)
+    foot.position.set(0, -A.shinLen, -footLen * 0.22)
     knee.add(foot)
-    return { hip, knee }
+    return { hip, knee, foot }
   }
   const legL = mkLeg(-1)
   const legR3 = mkLeg(1)
 
-  const baseLean = assetId === 'person.elderly' ? 0.18 : 0
+  // Root height that rests the prone (lie) body flush on the ground: the
+  // deepest forward extent after tipping (feet dominate).
+  const lieY = Math.max(
+    A.chestZ * 0.275 + A.bustZ + 0.045,
+    A.waistZ * 0.5 + Math.max(0, A.bellyZ),
+    A.hipZ * 0.5,
+    footLen * 0.72,
+    A.headW * 0.5
+  )
 
   const j: PersonJoints = {
     root,
@@ -279,9 +342,16 @@ function buildPerson(assetId: string, params?: Record<string, number | string>):
     shoulderR: armR2.shoulder,
     elbowL: armL.elbow,
     elbowR: armR2.elbow,
-    legLen,
-    scale: s,
-    baseLean
+    footL: legL.foot,
+    footR: legR3.foot,
+    legLen: A.legLen,
+    thighLen: A.thighLen,
+    shinLen: A.shinLen,
+    footLen,
+    scale: A.targetH / 1.78,
+    restAbd,
+    lieY,
+    elderly: A.isElderly
   }
 
   const setTint = makeSetTint(group)
@@ -289,7 +359,7 @@ function buildPerson(assetId: string, params?: Record<string, number | string>):
   // Prime a neutral pose.
   animate({ gait: 'stand', phase: 0, speed: 0, distance: 0, time: 0 })
 
-  return { group, height: H, animate, setTint }
+  return { group, height: A.targetH, animate, setTint }
 }
 
 function resetPersonPose(j: PersonJoints): void {
@@ -305,6 +375,8 @@ function resetPersonPose(j: PersonJoints): void {
   j.shoulderR.rotation.set(0, 0, 0)
   j.elbowL.rotation.set(0, 0, 0)
   j.elbowR.rotation.set(0, 0, 0)
+  j.footL.rotation.set(0, 0, 0)
+  j.footR.rotation.set(0, 0, 0)
 }
 
 function animatePerson(j: PersonJoints, input: AnimInput): void {
@@ -312,13 +384,31 @@ function animatePerson(j: PersonJoints, input: AnimInput): void {
   const t = input.time
   const p = input.phase
   const swing = Math.sin(p * TAU)
-  j.torso.rotation.x = j.baseLean
+
+  // Elderly compound stance (bone-angle layer, attenuated per pose; explicit
+  // joint overrides add on top, never fight the base stance).
+  const stance = j.elderly ? elderlyPoseWeight(input.gait) : { thoracic: 0, knee: 0 }
+  const thPitch = stance.thoracic * ELDERLY_POSE.thoracicPitch
+  const kneeFlex = stance.knee * ELDERLY_POSE.kneeFlex
+  const shoulderDroop = stance.thoracic * ELDERLY_POSE.shoulderDroop
+  j.torso.rotation.x = thPitch
+  if (thPitch !== 0) j.head.rotation.x = -thPitch * 0.9 // keep the gaze level
+  if (kneeFlex !== 0) {
+    j.kneeL.rotation.x = -kneeFlex
+    j.kneeR.rotation.x = -kneeFlex
+    // Counter-tip the feet so the soles stay flat, then close the exact
+    // height delta: the flexed knee shortens the leg (sole rises) while the
+    // tipped heel dips below the ankle line — closed form → soles at 0.
+    j.footL.rotation.x = kneeFlex
+    j.footR.rotation.x = kneeFlex
+    j.root.position.y = -(j.shinLen * (1 - Math.cos(kneeFlex))) + j.footLen * Math.sin(kneeFlex) * 0.22
+  }
 
   switch (input.gait) {
     case 'stand':
     case 'gesture': {
       // Neutral with tiny breathing bob.
-      j.root.position.y = Math.sin(t * 1.5) * 0.005
+      j.root.position.y += Math.sin(t * 1.5) * 0.005
       if (input.gait === 'gesture') {
         // One forearm raised, gently waving.
         j.shoulderR.rotation.x = -2.3
@@ -339,31 +429,32 @@ function animatePerson(j: PersonJoints, input: AnimInput): void {
       j.shoulderL.rotation.x = -legAngle * 0.8
       j.shoulderR.rotation.x = legAngle * 0.8
       // Lower legs bend on the back-swing.
-      j.kneeL.rotation.x = -Math.max(0, -Math.sin(p * TAU)) * 0.8
-      j.kneeR.rotation.x = -Math.max(0, -Math.sin(p * TAU + Math.PI)) * 0.8
+      j.kneeL.rotation.x -= Math.max(0, -Math.sin(p * TAU)) * 0.8
+      j.kneeR.rotation.x -= Math.max(0, -Math.sin(p * TAU + Math.PI)) * 0.8
       j.elbowL.rotation.x = -0.3
       j.elbowR.rotation.x = -0.3
-      j.root.position.y = Math.abs(swing) * bobAmp
-      if (input.gait === 'run') j.torso.rotation.x = j.baseLean + 0.15
+      j.root.position.y += Math.abs(swing) * bobAmp
+      if (input.gait === 'run') j.torso.rotation.x += 0.15
       break
     }
     case 'crouch': {
       // Deep squat: femur near horizontal, shins angled back, torso leaning
       // forward (negative X rotation tips upward limbs toward -Z). Leg height
-      // is closed form so the feet stay grounded for any person scale:
+      // is closed form from the actual thigh/shin lengths so the feet stay
+      // grounded for any person scale or body type:
       //   crouchLegH = femur·cos(hip) + shin·cos(hip+knee)
-      //   toeLift compensates the heel raising as the shin tilts back.
-      const hip = 1.75
+      //   toeLift compensates the toe dipping as the shin tilts back.
+      const hip = 1.85
       const knee = -2.05
       const shinAngle = hip + knee
-      const crouchLegH = j.legLen * 0.52 * Math.cos(hip) + j.legLen * 0.48 * Math.cos(shinAngle)
-      const toeLift = Math.max(0, -Math.sin(shinAngle)) * 0.16 * j.scale
-      j.root.position.y = -(j.legLen - crouchLegH - toeLift)
-      j.hipL.rotation.x = hip
-      j.hipR.rotation.x = hip
-      j.kneeL.rotation.x = knee
-      j.kneeR.rotation.x = knee
-      j.torso.rotation.x = -0.55 - j.baseLean
+      const crouchLegH = j.thighLen * Math.cos(hip) + j.shinLen * Math.cos(shinAngle)
+      const toeLift = Math.max(0, -Math.sin(shinAngle)) * j.footLen * 0.72
+      j.root.position.y += -(j.legLen - crouchLegH - toeLift)
+      j.hipL.rotation.x += hip
+      j.hipR.rotation.x += hip
+      j.kneeL.rotation.x += knee
+      j.kneeR.rotation.x += knee
+      j.torso.rotation.x += -0.55
       j.shoulderL.rotation.x = 0.65
       j.shoulderR.rotation.x = 0.65
       j.elbowL.rotation.x = 0.35
@@ -376,27 +467,28 @@ function animatePerson(j: PersonJoints, input: AnimInput): void {
       break
     }
     case 'sit': {
-      const chairH = 0.45 * j.scale
-      j.root.position.y = -(j.legLen - chairH)
+      // Hips settle at shin height so vertical shins put the soles at 0; the
+      // seat surface is the actual thigh/pelvis underside.
+      j.root.position.y += -(j.legLen - j.shinLen)
       // Thighs horizontal, lower legs vertical.
       j.hipL.rotation.x = -Math.PI / 2
       j.hipR.rotation.x = -Math.PI / 2
       j.kneeL.rotation.x = Math.PI / 2
       j.kneeR.rotation.x = Math.PI / 2
-      j.torso.rotation.x = j.baseLean
       break
     }
     case 'lie': {
-      // Tip the whole body flat; pelvis raised so body rests on ground.
+      // Tip the whole body flat; raise the root by the prone profile depth so
+      // the body rests on the ground instead of bridging above it.
       j.root.rotation.x = -Math.PI / 2
-      j.root.position.y = 0.18 * j.scale
+      j.root.position.y += j.lieY
       j.root.position.z = j.legLen * 0.5
       break
     }
     case 'fall': {
       // Fallen backward, arms up.
       j.root.rotation.x = 1.4
-      j.root.position.y = 0.25 * j.scale
+      j.root.position.y += 0.25 * j.scale
       j.root.position.z = -j.legLen * 0.3
       j.shoulderL.rotation.x = -2.2
       j.shoulderR.rotation.x = -2.2
@@ -404,6 +496,16 @@ function animatePerson(j: PersonJoints, input: AnimInput): void {
       j.hipR.rotation.x = -0.2
       break
     }
+  }
+
+  // Static arm abduction clears the widened torso; add after the gait pose.
+  if (j.restAbd !== 0) {
+    j.shoulderL.rotation.z -= j.restAbd
+    j.shoulderR.rotation.z += j.restAbd
+  }
+  if (shoulderDroop !== 0) {
+    j.shoulderL.rotation.x += shoulderDroop
+    j.shoulderR.rotation.x += shoulderDroop
   }
 
   // Manual pose offsets on top of the gait (fight/dance blocking).
