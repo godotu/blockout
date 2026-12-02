@@ -33,9 +33,46 @@ import type { Entity, LightingPresetId, Scene as DocScene, Shot } from '@engine/
 import { useStore, selectedEntityIds } from '../store'
 import { on } from '../bus'
 import { buildAsset, markMesh, labelSprite, type BuiltAsset } from './builders'
+import { attachHumanoidRigDriver, type HumanoidRigDriver } from './humanoidRigDriver'
 import { INTERIOR_LIGHT, classifyInterior, collectFillCandidates } from './interiorLighting'
 
 const RAD2DEG = 180 / Math.PI
+
+const STATIC_TINT_HEX = /^#[0-9a-f]{6}$/i
+
+/**
+ * Soft clay tint for static (non-humanoid) custom GLBs: clamp an optional
+ * #rrggbb params.color to a low-saturation mid-tone and blend 50% onto the
+ * loaded materials. Invalid/empty colors leave the model untouched.
+ */
+function applyStaticClayTint(scene: THREE.Object3D, raw: string): void {
+  const trimmed = raw.trim()
+  if (!STATIC_TINT_HEX.test(trimmed)) return
+  const src = new THREE.Color()
+  try {
+    src.set(trimmed)
+  } catch {
+    return
+  }
+  const hsl = { h: 0, s: 0, l: 0 }
+  src.getHSL(hsl, THREE.SRGBColorSpace)
+  const clay = new THREE.Color().setHSL(
+    hsl.h,
+    Math.min(hsl.s, 0.28),
+    Math.min(0.6, Math.max(0.38, hsl.l)),
+    THREE.SRGBColorSpace
+  )
+  scene.traverse((obj) => {
+    const mesh = obj as THREE.Mesh
+    if (!(mesh.isMesh ?? false)) return
+    const mats = Array.isArray(mesh.material) ? [...mesh.material] : [mesh.material]
+    mesh.material = mats.map((m) => {
+      const cm = (m as THREE.MeshLambertMaterial).clone()
+      if (cm.color) cm.color.lerp(clay, 0.5)
+      return cm
+    }) as THREE.Material | THREE.Material[]
+  })
+}
 
 /**
  * Recording feel per Control setting. `rate` is the exponential-approach
@@ -56,6 +93,8 @@ interface EntityVisual {
   label?: THREE.Sprite
   model?: THREE.Group
   parts?: Map<string, {node: THREE.Object3D; bind: THREE.Matrix4}>
+  /** Present when the imported GLB carries a mapped humanoid skeleton. */
+  rigDriver?: HumanoidRigDriver | null
   load?: Promise<void>
   loadError?: string
 }
@@ -469,6 +508,14 @@ export class SceneManager {
         node.updateMatrix()
         visual.parts!.set(node.name, {node, bind: node.matrix.clone()})
       })
+      // Universal humanoid rig driver: maps Mixamo/Mesh2Motion/MakeHuman/Rigify
+      // skeletons onto the standard 14 logical bones and drives them with the
+      // same gait semantics as the built-in person. Non-humanoid props get
+      // null (zero impact) — and optionally a soft clay tint.
+      visual.rigDriver = attachHumanoidRigDriver(scene, visual.entity.params)
+      if (!visual.rigDriver && !/^(true|1)$/i.test(String(visual.entity.params?.keepMaterial ?? ''))) {
+        applyStaticClayTint(scene, String(visual.entity.params?.color ?? ''))
+      }
     } catch (error) {
       if (this.disposed || this.visuals.get(visual.entity.id) !== visual) return
       visual.loadError = `${visual.entity.name} (${visual.entity.id}; ${path ?? 'missing sourceFile'}): ${String(error)}`
@@ -1973,6 +2020,14 @@ export class SceneManager {
       }
       const stride = GAITS[es.gait].strideLength * Math.max(visual.entity.transform.scale, 0.2)
       const phase = stride > 0 ? (es.distanceTravelled / stride) % 1 : 0
+      visual.rigDriver?.animate({
+        gait: es.gait,
+        phase,
+        speed: es.speed,
+        distance: es.distanceTravelled,
+        time: t,
+        overrides: es.joints
+      })
       visual.built.animate?.({
         gait: es.gait,
         phase,

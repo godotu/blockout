@@ -92,3 +92,25 @@ scales the standing height by the pose ratio matching the renderer rig
 people honor `heightMeters` ahead of the height multiplier, matching
 `personParams.ts`. Auto-framing on seated/crouched/prone subjects no longer
 aims above their heads.
+
+## 2026-12-02 — Universal humanoid rig driver for imported GLB humanoids
+
+Imported skinned GLB humanoids are now fully animated, matching the built-in
+procedural person. `src/renderer/viewport/humanoidRigDriver.ts` auto-maps
+six rig ecosystems (Mixamo, Mesh2Motion/Quaternius, Blender Rigify,
+MakeHuman, VRM/Unity Humanoid, plain Blender names) onto 14 standard logical
+bones (`hips…footR`); non-humanoid props get `null` and are untouched. The
+driver captures the bind pose, replaces materials with a matte clay-grey
+(softer tint via `params.color`, `keepMaterial` preserved), applies 7-step
+body types (`slim…obese`) / numeric `build` as X/Z bone scaling (Y length
+untouched — soles stay planted), normalizes `heightMeters` (0.75–2.30), and
+attaches sculptural hair via `src/renderer/viewport/hairAttachments.ts`
+(12 styles incl. bun, ponytail, bob, bald horseshow; charcoal/silver clay).
+Every frame `animate({gait, phase, …, overrides})` restores the bind pose,
+applies builders.ts-semantics poses (sit/crouch/lie drop the body, walk/jog/
+run swing limbs, 18 manual joint channels on top), then clamps the model so
+its lowest point rests exactly on y=0. `SceneManager.loadCustomModel`
+attaches the driver (driven per-frame in `applyTime`, identical to built-in
+people); static GLBs still get the soft clay tint. 18 new unit tests pin
+mapping across three ecosystems, gait/override rotations, grounding,
+build scaling, hair attachment and prop rejection.
