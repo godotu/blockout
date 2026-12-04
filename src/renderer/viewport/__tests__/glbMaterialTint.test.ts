@@ -117,6 +117,18 @@ function grouplessGeometry(): THREE.BufferGeometry {
   return geo
 }
 
+/**
+ * Mirrors the draw-call count of three.js `WebGLRenderer.renderObject()`:
+ *   - material ARRAY  -> one draw per `geometry.groups` entry
+ *   - single MATERIAL -> one draw for the whole geometry
+ * So an array material on a groupless geometry issues ZERO draws and the
+ * mesh is invisible (the render job still reports success), while a single
+ * material always draws the whole geometry exactly once.
+ */
+function drawCallsFor(material: THREE.Material | THREE.Material[], geometry: THREE.BufferGeometry): number {
+  return Array.isArray(material) ? geometry.groups.length : 1
+}
+
 // ---------------------------------------------------------------------------
 // 1. humanoidRigDriver kept-material tint
 // ---------------------------------------------------------------------------
@@ -164,11 +176,18 @@ describe('humanoid keepMaterial + color preserves material shape', () => {
     rig.group.add(mesh)
     expect(geo.groups.length).toBe(0)
     expect(Array.isArray(mesh.material)).toBe(false)
+    // Before tint: single material + no groups -> whole geometry drawn once.
+    expect(drawCallsFor(mesh.material as THREE.Material, geo)).toBe(1)
     attachHumanoidRigDriver(rig.group, { keepMaterial: true, color: '#c94d4d' })
     // FIXED behavior: shape preserved -> renderer takes the whole-geometry
     // branch -> mesh is drawn.
     expect(Array.isArray(mesh.material)).toBe(false)
     expect((mesh.material as THREE.MeshStandardMaterial).userData.baseColor).toBeInstanceOf(THREE.Color)
+    expect(drawCallsFor(mesh.material as THREE.Material, geo)).toBe(1)
+    // RED-side proof (the pre-fix bug): had the tint wrapped the single
+    // material into an array, groups.length === 0 makes the loop body never
+    // run -> 0 draw calls -> the whole GLB body disappears from the frame.
+    expect(drawCallsFor([mesh.material as THREE.Material], geo)).toBe(0)
   })
 })
 
