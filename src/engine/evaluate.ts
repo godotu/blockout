@@ -115,35 +115,72 @@ const JOINT_RADIAN_LIMITS: Record<string, [number, number]> = {
  *  it must be a degrees-era leftover, so the whole set is read as degrees. */
 const JOINT_RADIANS_HARD_LIMIT = 3.5
 
+/** One joint source (a static pose's params or a single mark's joints) after
+ *  unit cleanup. */
+interface NormalizedJoints {
+  joints: Record<string, number>
+  /** The key/value that proved this source is degrees-era; null when radians. */
+  suspect: readonly [string, number] | null
+  /** Keys still out of range after degree conversion (clamped). */
+  clamped: string[]
+}
+
 /**
  * Safe degradation for stored joints that predate the radians contract
  * (issue_3fb8fecc): e.g. hipLX:45 written as degrees into a radians field used
- * to swing the thigh to the shoulder. Any |value| > the schema bound proves a
- * degrees-era set, so convert the whole entity's joints by π/180, clamp
- * whatever is still out of range, and surface a note so the upper layer can
- * ask for a re-save. Never feed out-of-range joints to the renderer.
+ * to swing the thigh to the shoulder. Any |value| > the schema bound proves
+ * THIS SOURCE is a degrees-era set, so convert the whole set by π/180 and clamp
+ * whatever is still out of range.
+ *
+ * Detection must run per source, BEFORE static pose joints and mark joints are
+ * layered: two individually legal radian sets (3.0 + 1.0) may sum past the
+ * bound, but that sum proves nothing about their units (issue degree-joint
+ * false positive). Never feed out-of-range joints to the renderer; a note so
+ * the upper layer can ask for a re-save is attached where a conversion really
+ * happened.
  */
-function normalizeLegacyJoints(entity: EntityState): void {
-  const entries = Object.entries(entity.joints ?? {})
-  const suspect = entries.find(([, v]) => Math.abs(v) > JOINT_RADIANS_HARD_LIMIT)
-  if (!suspect) return
+function normalizeJointSource(joints: Record<string, number>): NormalizedJoints {
+  const entries = Object.entries(joints)
+  const suspect = entries.find(([, value]) => Math.abs(value) > JOINT_RADIANS_HARD_LIMIT) ?? null
+  if (!suspect) return { joints, suspect: null, clamped: [] }
   const clamped: string[] = []
-  const fixed = entries.map(([key, v]) => {
-    let rad = v * Math.PI / 180
+  const out: Record<string, number> = {}
+  for (const [key, value] of entries) {
+    let rad = value * Math.PI / 180
     const range = JOINT_RADIAN_LIMITS[key]
     const limit = range ? range[1] : JOINT_RADIANS_HARD_LIMIT
     if (Math.abs(rad) > limit) {
       rad = Math.max(-limit, Math.min(limit, rad))
       clamped.push(key)
     }
-    return [key, rad] as const
-  })
-  entity.joints = Object.fromEntries(fixed)
-  entity.jointsLegacyNote =
-    `关节值 ${suspect[0]}=${suspect[1]} 是旧版度数制（弧度上限 ${JOINT_RADIANS_HARD_LIMIT}），已自动按度数换算为弧度后再求值` +
-    (clamped.length ? `，${clamped.join('、')} 换算后仍超出关节活动范围，已夹取` : '') +
-    `，建议重新保存该实体姿态以写入标准弧度`
+    out[key] = rad
+  }
+  return { joints: out, suspect, clamped }
 }
+
+/** Human-facing explanation for one converted source; names the side so the
+ *  upper layer knows whether the static pose or the keyframe needs a re-save. */
+function jointLegacyNote(source: NormalizedJoints, side: 'static' | 'track'): string {
+  const suspect = source.suspect!
+  const label = side === 'static' ? '静态姿态关节' : '关键帧关节'
+  const clamped = source.clamped.length
+    ? `，${source.clamped.join('、')} 换算后仍超出关节活动范围，已夹取`
+    : ''
+  return `${label} ${suspect[0]}=${suspect[1]} 为旧版度数制（弧度上限 ${JOINT_RADIANS_HARD_LIMIT}），已自动按度数换算为弧度后再求值${clamped}，建议重新保存该${side === 'static' ? '实体姿态' : '关键帧'}以写入标准弧度`
+}
+
+/** Combine several converted sources of one layer into one note payload. */
+function mergeNormalizedSources(sources: (NormalizedJoints | null)[]): NormalizedJoints | null {
+  let merged: NormalizedJoints | null = null
+  for (const source of sources) {
+    if (!source?.suspect) continue
+    if (!merged) merged = { joints: source.joints, suspect: source.suspect, clamped: [...source.clamped] }
+    else merged.clamped.push(...source.clamped)
+  }
+  if (merged) merged.clamped = [...new Set(merged.clamped)]
+  return merged
+}
+
 
 /** Evaluate a mark track at time t: position, heading, progress info. */
 function evaluateTrack<M extends MarkBase>(
@@ -297,6 +334,10 @@ export class ShotEvaluator {
   private entityLegs = new Map<string, { entity: Entity; marks: ActorMark[]; legs: Leg<ActorMark>[]; visibility: ActorMark[]; parts?: PartTrack[] }>()
   private partsByEntity = new Map<string, PartTrack[]>()
   private staticJointsByEntity = new Map<string, Record<string, number>>()
+  /** Static poses whose joints were degrees-era and got converted. */
+  private staticJointsLegacy = new Map<string, NormalizedJoints>()
+  /** Mark joints normalized once per mark (unit cleanup is per mark source). */
+  private markJointsCache = new WeakMap<ActorMark, NormalizedJoints | null>()
   private rigNoise: RigNoise
   private staticEntities: Entity[] = []
 
@@ -339,7 +380,12 @@ export class ShotEvaluator {
           ? [[key.slice(6), value] as const]
           : []
       )
-      if (joints.length) this.staticJointsByEntity.set(entity.id, Object.fromEntries(joints))
+      if (joints.length) {
+        // Normalize the static pose on its own, before any mark is layered in.
+        const normalized = normalizeJointSource(Object.fromEntries(joints))
+        this.staticJointsByEntity.set(entity.id, normalized.joints)
+        if (normalized.suspect) this.staticJointsLegacy.set(entity.id, normalized)
+      }
     }
   }
 
@@ -349,6 +395,16 @@ export class ShotEvaluator {
   private boardMarks = new Map<string, import('./types').ActorMark[]>()
   /** Cached boarding offsets, keyed by mark id (pure per document). */
   private boardOffsets = new Map<string, { x: number; y: number; z: number; rotY: number }>()
+
+  /** Unit-normalized joints of one mark, cached per mark source. */
+  private jointsOfMark(mark: ActorMark | null | undefined): NormalizedJoints | null {
+    if (!mark) return null
+    const cached = this.markJointsCache.get(mark)
+    if (cached !== undefined) return cached
+    const normalized = mark.joints ? normalizeJointSource(mark.joints) : null
+    this.markJointsCache.set(mark, normalized)
+    return normalized
+  }
 
   /** Position + heading of one entity at time t (for boarding offsets). */
   private poseOf(entityId: string, t: number): { position: V3; heading: number } {
@@ -374,7 +430,11 @@ export class ShotEvaluator {
    * target vehicle at the offset captured at boarding time — walk to the bus
    * door at mark 3, then ride the bus wherever it goes.
    */
-  private resolveBoardings(entities: EntityState[], time: number): void {
+  private resolveBoardings(
+    entities: EntityState[],
+    time: number,
+    trackLegacyByEntity: Map<string, NormalizedJoints>
+  ): void {
     if (this.boardMarks.size === 0) return
     const byId = new Map(entities.map((e) => [e.entityId, e]))
     for (const [entityId, marks] of this.boardMarks) {
@@ -413,13 +473,19 @@ export class ShotEvaluator {
       rider.gait = 'stand'
       rider.speed = vehicle.speed
       rider.distanceTravelled = vehicle.distanceTravelled
-      if (active.joints) rider.joints = { ...active.joints }
+      const boardingJoints = this.jointsOfMark(active)
+      if (boardingJoints) {
+        rider.joints = { ...boardingJoints.joints }
+        if (boardingJoints.suspect) trackLegacyByEntity.set(entityId, boardingJoints)
+      }
     }
   }
 
   evaluate(t: number): ShotState {
     const time = Math.min(Math.max(0, t), this.shot.duration)
     const entities: EntityState[] = []
+    /** Track (mark) sources converted from degrees, keyed by entity id. */
+    const trackLegacyByEntity = new Map<string, NormalizedJoints>()
 
     for (const { entity, marks, legs, visibility, parts } of this.entityLegs.values()) {
       const r = evaluateTrack(marks, legs, time)
@@ -434,15 +500,20 @@ export class ShotEvaluator {
       // Joints: hold the mark's pose at a mark; interpolate between the
       // departure and arrival marks' poses while travelling (eased with the
       // same curve as the travel itself so limbs land with the body).
+      const fromJoints = r.leg ? this.jointsOfMark(r.leg.from) : null
+      const toJoints = r.leg ? this.jointsOfMark(r.leg.to) : null
+      const holdJoints = r.leg ? null : this.jointsOfMark(r.atMark)
       const joints = r.leg
         ? lerpJoints(
-            r.leg.from.joints,
-            r.leg.to.joints,
+            fromJoints?.joints,
+            toJoints?.joints,
             easedProgress(r.legProgress, r.leg.from.easeOut, r.leg.to.easeIn)
           )
-        : r.atMark?.joints
-          ? { ...r.atMark.joints }
+        : holdJoints
+          ? { ...holdJoints.joints }
           : undefined
+      const trackLegacy = mergeNormalizedSources([fromJoints, toJoints, holdJoints])
+      if (trackLegacy) trackLegacyByEntity.set(entity.id, trackLegacy)
       entities.push({
         entityId: entity.id,
         position: r.position,
@@ -475,7 +546,7 @@ export class ShotEvaluator {
       })
     }
 
-    this.resolveBoardings(entities, time)
+    this.resolveBoardings(entities, time, trackLegacyByEntity)
     this.resolveMarriages(entities, time)
 
     // Boarding can replace the track's joint offsets. Layer the authored
@@ -489,7 +560,13 @@ export class ShotEvaluator {
         }
         entity.joints = Object.fromEntries(offsets)
       }
-      normalizeLegacyJoints(entity)
+      const staticLegacy = this.staticJointsLegacy.get(entity.entityId)
+      const trackLegacy = trackLegacyByEntity.get(entity.entityId)
+      const notes = [
+        staticLegacy ? jointLegacyNote(staticLegacy, 'static') : null,
+        trackLegacy ? jointLegacyNote(trackLegacy, 'track') : null
+      ].filter((note): note is string => Boolean(note))
+      if (notes.length) entity.jointsLegacyNote = notes.join('；')
     }
 
     return { time, camera: this.evaluateCamera(time, entities), entities }
