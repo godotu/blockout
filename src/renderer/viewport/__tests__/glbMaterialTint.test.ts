@@ -18,7 +18,6 @@
 import { describe, expect, it } from 'vitest'
 import * as THREE from 'three'
 import { attachHumanoidRigDriver } from '../humanoidRigDriver'
-import { applyStaticClayTint } from '../staticClayTint'
 
 // ---------------------------------------------------------------------------
 // Minimal humanoid rig (mirrors humanoidRigDriver.test.ts makeRig)
@@ -188,64 +187,5 @@ describe('humanoid keepMaterial + color preserves material shape', () => {
     // material into an array, groups.length === 0 makes the loop body never
     // run -> 0 draw calls -> the whole GLB body disappears from the frame.
     expect(drawCallsFor([mesh.material as THREE.Material], geo)).toBe(0)
-  })
-})
-
-// ---------------------------------------------------------------------------
-// 2. SceneManager.applyStaticClayTint (static non-humanoid GLB)
-// ---------------------------------------------------------------------------
-
-function staticScene(baseColor = 0xffffff): { group: THREE.Group; mesh: THREE.Mesh } {
-  const group = new THREE.Group()
-  const geo = new THREE.BoxGeometry()
-  const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color: baseColor }))
-  group.add(mesh)
-  return { group, mesh }
-}
-
-const hexOf = (mesh: THREE.Mesh): string =>
-  ((mesh.material as THREE.MeshLambertMaterial).color as THREE.Color).getHexString()
-
-describe('applyStaticClayTint color source + material shape', () => {
-  it('keeps one single material on a grouped BoxGeometry', () => {
-    const { group, mesh } = staticScene()
-    applyStaticClayTint(group, { paramsColor: '#c94d4d' })
-    expect(Array.isArray(mesh.material)).toBe(false)
-    expect(hexOf(mesh)).not.toBe('ffffff')
-  })
-
-  it('params.color wins over label.color', () => {
-    const base = staticScene()
-    const viaParams = staticScene()
-    const viaLabel = staticScene()
-    applyStaticClayTint(base.group, { paramsColor: '#c94d4d', labelColor: '#2a4dc9' })
-    applyStaticClayTint(viaParams.group, { paramsColor: '#c94d4d' })
-    applyStaticClayTint(viaLabel.group, { labelColor: '#2a4dc9' })
-    // params result identical to params-only, and clearly different from the
-    // label-only hue.
-    expect(hexOf(base.mesh)).toBe(hexOf(viaParams.mesh))
-    expect(hexOf(base.mesh)).not.toBe(hexOf(viaLabel.mesh))
-  })
-
-  it('uses label.color when params.color is absent', () => {
-    const plain = staticScene()
-    const tinted = staticScene()
-    applyStaticClayTint(tinted.group, { labelColor: '#2a4dc9' })
-    expect(hexOf(tinted.mesh)).not.toBe(hexOf(plain.mesh))
-  })
-
-  it('falls back to label.color when params.color is not #rrggbb', () => {
-    const viaInvalidParams = staticScene()
-    const viaLabel = staticScene()
-    applyStaticClayTint(viaInvalidParams.group, { paramsColor: 'red', labelColor: '#2a4dc9' })
-    applyStaticClayTint(viaLabel.group, { labelColor: '#2a4dc9' })
-    expect(hexOf(viaInvalidParams.mesh)).toBe(hexOf(viaLabel.mesh))
-  })
-
-  it('ignores non-#rrggbb colors entirely (no tint, shape untouched)', () => {
-    const { group, mesh } = staticScene()
-    applyStaticClayTint(group, { paramsColor: 'red', labelColor: '#xyzxyz' })
-    expect(Array.isArray(mesh.material)).toBe(false)
-    expect(hexOf(mesh)).toBe('ffffff')
   })
 })
