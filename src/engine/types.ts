@@ -322,6 +322,12 @@ export interface EntityState {
   speed: number
   /** Authored entity offsets plus evaluated mark offsets (radians). */
   joints?: Record<string, number>
+  /**
+   * Present when the evaluated joints contained pre-radians-era degree values:
+   * they were auto-converted (and clamped when still out of range) so the pose
+   * renders sanely, but the entity should be re-saved to persist clean radians.
+   */
+  jointsLegacyNote?: string
 }
 
 /** Result of evaluating the camera at time t (rig noise already applied). */

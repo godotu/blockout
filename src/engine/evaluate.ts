@@ -76,6 +76,75 @@ function buildLegs<M extends MarkBase>(marks: M[]): Leg<M>[] {
   return legs
 }
 
+/** Displacement below this is a pose change in place, not a walk. */
+const STATIONARY_PATH_TOLERANCE = 0.02
+
+/**
+ * Gait while inside a leg. A leg with (near-)zero path length never moves the
+ * body: it is a pose hold (same gait at both ends) or an in-place pose morph
+ * (first half the departure pose, second half the arrival pose) — never a
+ * walk, because nobody is walking. A zero-length leg toward a travelling gait
+ * can't start walking either, so it holds the departure pose. Legs with real
+ * displacement carry the body with the arrival gait when that gait travels,
+ * else keep the historical walk-there behaviour (sit target still walked to).
+ */
+function legGait(leg: Leg<ActorMark>, u: number): GaitId {
+  if (leg.path.length < STATIONARY_PATH_TOLERANCE) {
+    if (leg.from.gait === leg.to.gait) return leg.from.gait
+    if (GAITS[leg.to.gait].travels) return leg.from.gait
+    return u < 0.5 ? leg.from.gait : leg.to.gait
+  }
+  return GAITS[leg.to.gait].travels ? leg.to.gait : 'walk'
+}
+
+/** Per-joint legal radian ranges. Mirrors the write-side contract
+ *  (blockoutOperations JOINT_RADIAN_LIMITS); duplicated here because this file
+ *  is a managed copy of the renderer fork and must stay self-contained. */
+const JOINT_RADIAN_LIMITS: Record<string, [number, number]> = {
+  shoulderLX: [-3.2, 3.2], shoulderRX: [-3.2, 3.2],
+  shoulderLZ: [-2.7, 2.7], shoulderRZ: [-2.7, 2.7],
+  elbowL: [-2.7, 2.7], elbowR: [-2.7, 2.7],
+  hipLX: [-2.7, 2.7], hipRX: [-2.7, 2.7],
+  hipLZ: [-1.6, 1.6], hipRZ: [-1.6, 1.6],
+  kneeL: [-2.7, 2.7], kneeR: [-2.7, 2.7],
+  torsoX: [-1.6, 1.6], torsoY: [-1.5, 1.5], torsoZ: [-1.0, 1.0],
+  headX: [-0.85, 0.85], headY: [-1.5, 1.5], headZ: [-0.85, 0.85],
+}
+
+/** Any |value| above this cannot be a legal radian (write-side schema bound):
+ *  it must be a degrees-era leftover, so the whole set is read as degrees. */
+const JOINT_RADIANS_HARD_LIMIT = 3.5
+
+/**
+ * Safe degradation for stored joints that predate the radians contract
+ * (issue_3fb8fecc): e.g. hipLX:45 written as degrees into a radians field used
+ * to swing the thigh to the shoulder. Any |value| > the schema bound proves a
+ * degrees-era set, so convert the whole entity's joints by π/180, clamp
+ * whatever is still out of range, and surface a note so the upper layer can
+ * ask for a re-save. Never feed out-of-range joints to the renderer.
+ */
+function normalizeLegacyJoints(entity: EntityState): void {
+  const entries = Object.entries(entity.joints ?? {})
+  const suspect = entries.find(([, v]) => Math.abs(v) > JOINT_RADIANS_HARD_LIMIT)
+  if (!suspect) return
+  const clamped: string[] = []
+  const fixed = entries.map(([key, v]) => {
+    let rad = v * Math.PI / 180
+    const range = JOINT_RADIAN_LIMITS[key]
+    const limit = range ? range[1] : JOINT_RADIANS_HARD_LIMIT
+    if (Math.abs(rad) > limit) {
+      rad = Math.max(-limit, Math.min(limit, rad))
+      clamped.push(key)
+    }
+    return [key, rad] as const
+  })
+  entity.joints = Object.fromEntries(fixed)
+  entity.jointsLegacyNote =
+    `关节值 ${suspect[0]}=${suspect[1]} 是旧版度数制（弧度上限 ${JOINT_RADIANS_HARD_LIMIT}），已自动按度数换算为弧度后再求值` +
+    (clamped.length ? `，${clamped.join('、')} 换算后仍超出关节活动范围，已夹取` : '') +
+    `，建议重新保存该实体姿态以写入标准弧度`
+}
+
 /** Evaluate a mark track at time t: position, heading, progress info. */
 function evaluateTrack<M extends MarkBase>(
   marks: M[],
@@ -359,10 +428,9 @@ export class ShotEvaluator {
       const heading =
         rotation?.y ?? arriveHeading ?? r.travelHeading ?? this.lastTravelHeading(legs, time) ?? entity.transform.rotationY
       const visible = visibleAt(entity,visibility,time)
-      // Gait: while travelling, the gait of the mark we travel toward;
-      // while holding, the gait of the mark we're at.
-      const gait: GaitId = r.leg ? r.leg.to.gait : (r.atMark?.gait ?? 'stand')
-      const spec = GAITS[gait]
+      // Gait: holding, the gait of the mark we're at; inside a leg, per
+      // legGait (hold/morph in place, travel gait with real displacement).
+      const gait: GaitId = r.leg ? legGait(r.leg, r.legProgress) : (r.atMark?.gait ?? 'stand')
       // Joints: hold the mark's pose at a mark; interpolate between the
       // departure and arrival marks' poses while travelling (eased with the
       // same curve as the travel itself so limbs land with the body).
@@ -383,7 +451,7 @@ export class ShotEvaluator {
         ...(rotation || entity.transform.rotationZ !== undefined ? {rotationZ: rotation?.z ?? entity.transform.rotationZ} : {}),
         ...(visible !== undefined ? {visible} : {}),
         ...(parts?.length ? {parts: Object.fromEntries(parts.map(part => [part.name, evaluatePart(part, time)]))} : {}),
-        gait: r.leg && spec.travels ? gait : r.leg ? 'walk' : gait,
+        gait,
         distanceTravelled: r.distanceTravelled,
         speed: r.speed,
         joints
@@ -414,12 +482,14 @@ export class ShotEvaluator {
     // offsets onto the final track pose, including riders and unmarked actors.
     for (const entity of entities) {
       const base = this.staticJointsByEntity.get(entity.entityId)
-      if (!base) continue
-      const offsets = new Map(Object.entries(base))
-      for (const [key, value] of Object.entries(entity.joints ?? {})) {
-        if (value !== 0) offsets.set(key, (offsets.get(key) ?? 0) + value)
+      if (base) {
+        const offsets = new Map(Object.entries(base))
+        for (const [key, value] of Object.entries(entity.joints ?? {})) {
+          if (value !== 0) offsets.set(key, (offsets.get(key) ?? 0) + value)
+        }
+        entity.joints = Object.fromEntries(offsets)
       }
-      entity.joints = Object.fromEntries(offsets)
+      normalizeLegacyJoints(entity)
     }
 
     return { time, camera: this.evaluateCamera(time, entities), entities }
