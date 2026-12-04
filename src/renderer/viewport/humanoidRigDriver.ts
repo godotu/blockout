@@ -491,15 +491,23 @@ export function attachHumanoidRigDriver(
       // Even with kept materials, a valid color still tints softly.
       const tint = mutedClay(params.color as string)
       for (const mesh of meshes) {
-        const mats = Array.isArray(mesh.material) ? [...mesh.material] : [mesh.material]
-        mesh.material = mats.map((m) => {
+        // Preserve the material's original SHAPE: single -> single Material,
+        // array -> array. GLTF meshes normally have ONE material and a
+        // geometry with NO groups; three.js draws array materials only per
+        // geometry.groups, so forcing a single material into a 1-element
+        // array issues zero draws and makes the whole model disappear.
+        const source = mesh.material
+        const tintOne = (m: THREE.Material): THREE.Material => {
           const cm = clampPbr((m as THREE.MeshStandardMaterial).clone()) as THREE.MeshStandardMaterial
           if (cm.color) {
             cm.userData.baseColor = cm.color.clone()
             cm.color.lerp(tint, 0.5)
           }
           return cm
-        }) as THREE.Material | THREE.Material[]
+        }
+        mesh.material = Array.isArray(source)
+          ? source.map(tintOne)
+          : tintOne(source as THREE.Material)
       }
     }
   }
