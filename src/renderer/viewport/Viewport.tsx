@@ -79,9 +79,9 @@ function Hud(): JSX.Element | null {
       </button>
       {bearing !== null && activeMark && (
         <button
-          title={`Compass heading of the mark at the playhead — North = -Z, East = +X (Heading = −Pan, ${Math.round((activeMark.tilt * 180) / Math.PI)}° pitch)`}
+          title={`Shot camera heading at the playhead — North = -Z, East = +X (Heading = −Pan, ${Math.round((activeMark.tilt * 180) / Math.PI)}° pitch). Shot camera heading at playhead; free-view look is not measured`}
         >
-          <span className="hud-label">HEADING</span>
+          <span className="hud-label">SHOT HDG</span>
           {bearingLabel(bearing)} {Math.round(bearing) % 360}°
         </button>
       )}
