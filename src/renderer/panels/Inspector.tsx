@@ -16,6 +16,7 @@ import { CAMERA_MOVE_PRESETS } from '@engine/camera-moves'
 import { ACTION_PRESETS } from '@engine/action-presets'
 import { ShotEvaluator } from '@engine/evaluate'
 import { newId } from '@engine/ids'
+import { bearingToPan, formatHeading, panToBearing } from '../../shared/compass'
 import { getSceneManager } from '../export/scene-access'
 import type {
   ActorMark,
@@ -1112,6 +1113,47 @@ function CameraPoseSection({ scene, shot }: { scene: Scene; shot: Shot }): JSX.E
         {numField('X', active.position.x, 0.1, (m, v) => (m.position.x = v))}
         {numField('Height', active.position.y, 0.1, (m, v) => (m.position.y = Math.max(0, v)))}
         {numField('Z', active.position.z, 0.1, (m, v) => (m.position.z = v))}
+      </div>
+      {/* Compass readout + absolute-heading edit. Heading = −Pan (0 = North
+          (−Z), 90 = East (+X)); the Pan row below keeps the raw three.js yaw
+          in the old degrees convention. */}
+      <div className="field-row">
+        <div className="field" style={{ flex: 2 }}>
+          <label>Heading</label>
+          <p
+            title={`Compass readout of the active mark — North = -Z, East = +X. Heading = −Pan (Pan below is the raw yaw in the old convention: ${toDeg(active.pan)}°).`}
+            style={{
+              margin: 0,
+              padding: '7px 0',
+              fontSize: 12,
+              fontFamily: 'var(--mono)',
+              fontWeight: 600,
+              color: 'var(--text)',
+              whiteSpace: 'nowrap'
+            }}
+          >
+            {formatHeading(active.pan, active.tilt, active.focalLength)}
+          </p>
+        </div>
+        <div className="field" style={{ flex: 1 }}>
+          <label>Heading (°)</label>
+          <input
+            type="number"
+            min={0}
+            max={360}
+            step={1}
+            value={Math.round(panToBearing(active.pan))}
+            title="Absolute compass heading — 0 = North (−Z), 90 = East (+X), clockwise. Writes back to the mark's Pan."
+            onChange={(e) => {
+              const v = num(e.target.value)
+              if (v !== null) {
+                editActive('camera heading', (m) => {
+                  m.pan = bearingToPan(clamp(v, 0, 360))
+                })
+              }
+            }}
+          />
+        </div>
       </div>
       <div className="field-row">
         {numField('Pan', toDeg(active.pan), 1, (m, v) => (m.pan = toRad(v)), '°')}

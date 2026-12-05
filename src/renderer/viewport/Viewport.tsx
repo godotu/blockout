@@ -11,7 +11,8 @@ import { emit, type FramingKind } from '../bus'
 import { SceneManager } from './SceneManager'
 import { registerSceneManager, getSceneManager as getSceneManagerSafe } from '../export/scene-access'
 import { LENS_SET, SHOT_SIZES } from '@engine/camera'
-import type { AspectId, ShotSizeId } from '@engine/types'
+import type { AspectId, CameraMark, ShotSizeId } from '@engine/types'
+import { bearingLabel, panToBearing } from '../../shared/compass'
 
 const ASPECT_ORDER: AspectId[] = ['16:9', '9:16', '2.39:1', '4:3', '1:1']
 
@@ -35,6 +36,11 @@ function Hud(): JSX.Element | null {
   const sorted = [...shot.camera.marks].sort((a, b) => a.time - b.time)
   let lens = sorted[0]?.focalLength ?? 35
   for (const m of sorted) if (m.time <= time + 1e-6) lens = m.focalLength
+
+  // Compass heading of the mark at/before the playhead (editor readout).
+  let activeMark: CameraMark | undefined = sorted[0]
+  for (const m of sorted) if (m.time <= time + 1e-6) activeMark = m
+  const bearing = activeMark ? panToBearing(activeMark.pan) : null
 
   const cycleLens = (): void => {
     const idx = LENS_SET.findIndex((l) => l >= Math.round(lens))
@@ -71,6 +77,14 @@ function Hud(): JSX.Element | null {
         <span className="hud-label">FPS</span>
         {shot.fps}
       </button>
+      {bearing !== null && activeMark && (
+        <button
+          title={`Compass heading of the mark at the playhead — North = -Z, East = +X (Heading = −Pan, ${Math.round((activeMark.tilt * 180) / Math.PI)}° pitch)`}
+        >
+          <span className="hud-label">HEADING</span>
+          {bearingLabel(bearing)} {Math.round(bearing) % 360}°
+        </button>
+      )}
       {mode === 'shoot' && (
         <button title="Camera marks in this shot">
           <span className="hud-label">MARKS</span>

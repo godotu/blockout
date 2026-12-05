@@ -29,6 +29,7 @@ import {
 import { entityHeight } from '@engine/assets'
 import { headingOf } from '@engine/path'
 import { CAMERA_MOVE_PRESETS } from '@engine/camera-moves'
+import { createCompassLabels } from './axisLabels'
 import type { Entity, LightingPresetId, Scene as DocScene, Shot } from '@engine/types'
 import { useStore, selectedEntityIds } from '../store'
 import { on } from '../bus'
@@ -243,6 +244,9 @@ export class SceneManager {
     ;(grid.material as THREE.Material).transparent = true
     ;(grid.material as THREE.Material).opacity = 0.6
     this.overlay.add(grid)
+    // Ground compass labels (N/E/S/W — North = −Z, East = +X). Same overlay
+    // rules as the grid: editor chrome only, never part of an export pass.
+    this.overlay.add(createCompassLabels())
     const ground = new THREE.Mesh(
       new THREE.PlaneGeometry(200, 200),
       new THREE.ShadowMaterial({ opacity: 0.3 })
