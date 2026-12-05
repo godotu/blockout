@@ -15,6 +15,8 @@ import { ShotEvaluator } from '@engine/evaluate'
 import type { ProjectDoc, Scene, Shot } from '@engine/types'
 import { useStore } from '../store'
 import { getSceneManager, type SceneManager } from './scene-access'
+import { panToBearing } from '../../shared/compass'
+import { drawCompassBadge } from './compassBadge'
 
 /** 'auto' = the profile's native size; 720p/1080p pin the SHORT edge. */
 export type ExportResolution = 'auto' | '720p' | '1080p'
@@ -66,6 +68,21 @@ export function exportDims(
 
 let exportCanvas: HTMLCanvasElement | null = null
 let exportRenderer: THREE.WebGLRenderer | null = null
+
+// 2D staging canvas for still exports: the WebGL frame is blitted here so a
+// compass badge can be composited on top before PNG encoding. Video passes
+// never touch it (their frames go straight from the framebuffer to ffmpeg).
+let badgeCanvas: HTMLCanvasElement | null = null
+
+function getBadgeCanvas(width: number, height: number): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } {
+  if (!badgeCanvas) badgeCanvas = document.createElement('canvas')
+  // Resizing a canvas clears it, so only assign when the size changed.
+  if (badgeCanvas.width !== width) badgeCanvas.width = width
+  if (badgeCanvas.height !== height) badgeCanvas.height = height
+  const ctx = badgeCanvas.getContext('2d')
+  if (!ctx) throw new Error('2D canvas context unavailable')
+  return { canvas: badgeCanvas, ctx }
+}
 
 function getExportRenderer(): { canvas: HTMLCanvasElement; renderer: THREE.WebGLRenderer } {
   if (!exportCanvas || !exportRenderer) {
@@ -384,11 +401,19 @@ export async function exportShot(opts: ExportOptions): Promise<ExportResult> {
  * Export ONE frame — the playhead — as a full-quality still PNG. For pulling
  * specific reference frames (a key pose, the moment of impact) without
  * rendering the whole shot.
+ *
+ * With `showCompass` (default true) the PNG carries a bottom-right compass
+ * badge (heading dial + readout) so the frame shows the camera heading after
+ * it leaves the editor. The rendered pixels are otherwise untouched:
+ * `renderFrameAt` is called exactly as before and the frame is blitted 1:1.
+ * Test/AI-reference stills (`renderStillPngForTest`), raw reads, video passes
+ * and the contact sheet deliberately skip the badge.
  */
 export async function exportStillAtPlayhead(
   profileId: string,
   resolution: ExportResolution = 'auto',
-  showLabels = true
+  showLabels = true,
+  showCompass = true
 ): Promise<ExportResult> {
   const s = useStore.getState()
   const scene = s.scene()
@@ -407,7 +432,20 @@ export async function exportStillAtPlayhead(
   try {
     await manager.waitForModels()
     manager.renderFrameAt(renderer, t, width, height, 'clean', { showLabels })
-    const png = await canvasPng(canvas)
+    // Blit the WebGL frame into the 2D staging canvas, composite the compass
+    // badge, and encode the PNG from there. pan (rotation.y) → compass
+    // bearing via the shared convention; tilt (rotation.x) is already
+    // "positive = up", so pitch is just degrees. Roll is not applied to the
+    // badge — it stays screen-upright, matching the editor HUD.
+    const { canvas: staging, ctx } = getBadgeCanvas(width, height)
+    ctx.drawImage(canvas, 0, 0, width, height)
+    if (showCompass) {
+      drawCompassBadge(ctx, width, height, {
+        bearingDeg: panToBearing(manager.shotCam.rotation.y),
+        pitchDeg: (manager.shotCam.rotation.x * 180) / Math.PI
+      })
+    }
+    const png = await canvasPng(staging)
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
     const out = `${folder}/exports/${sanitize(scene.name)}/Shot-${sanitize(shot.name)}/frames/${sanitize(shot.name)}_${t.toFixed(2)}s_${stamp}.png`
     await window.blockout.exportWriteFile(out, png)
